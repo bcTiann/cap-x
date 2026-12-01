@@ -194,9 +194,12 @@ def stop_owned_a800(a800, owned):
 
 def open_model(stack, sim, a800, args, root, *, image_limit, with_vdm):
     port = args.a800_port
+    service = {"managed": False, "port": port}
     if port is None:
-        print(f"Starting an owned A800 Graph + MTP endpoint with an image limit of {image_limit}.", flush=True)
+        print("Starting the A800 Qwen FlashInfer + MTP5 service.", flush=True)
         command = ["bash", "-s", "--", args.a800_gpu, args.a800_base or "", image_limit]
+        if args.a800_max_model_len is not None:
+            command.append(args.a800_max_model_len)
         with (RUNNER / "start_a800.sh").open("rb") as script:
             result = a800.run(*command, stdin=script, stdout=subprocess.PIPE)
         owned = re.search(rb"^RUN_DIR=([^\r\n]+) PID=(\d+) PORT=(\d+) GPU=(\d+)$", result.stdout, re.MULTILINE)
@@ -205,20 +208,27 @@ def open_model(stack, sim, a800, args, root, *, image_limit, with_vdm):
         metadata = [value.decode() for value in owned.groups()]
         stack.callback(stop_owned_a800, a800, metadata)
         service = dict(zip(("run_dir", "pid", "port", "gpu"), metadata))
-        service["image_limit"] = image_limit
-        save_bytes(root / "a800.json", json.dumps(service).encode())
+        service.update(
+            managed=True, image_limit=image_limit,
+            vllm_version="0.29.0", attention_backend="flashinfer-native",
+            mtp_tokens=5, cuda_graph_mode="PIECEWISE",
+        )
         port = int(metadata[2])
     local = loopback_port()
     a800.forward("-L", f"127.0.0.1:{local}:127.0.0.1:{port}")
     for _ in range(100):
         try:
-            if MODEL in {item["id"] for item in from_http(f"http://127.0.0.1:{local}/v1/models")["data"]}:
+            models = from_http(f"http://127.0.0.1:{local}/v1/models")["data"]
+            model = next((item for item in models if item["id"] == MODEL), None)
+            if model is not None:
                 break
         except (ConnectionError, URLError, TimeoutError, ValueError):
             pass
         time.sleep(2)
     else:
         raise RuntimeError(f"Qwen endpoint did not become ready on A800 loopback port {port}.")
+    service["max_model_len"] = model.get("max_model_len")
+    save_bytes(root / "a800.json", json.dumps(service, indent=2).encode())
     coding_port = int(sim.forward("-R", f"127.0.0.1:0:127.0.0.1:{local}"))
     vdm_port = 0
     if with_vdm:
@@ -462,7 +472,11 @@ def main():
     simulation_gpus.add_argument("--sim-gpus", nargs=2, type=int, metavar=("GPU1", "GPU2"),
                                  help="Run up to two episodes concurrently on these distinct 4090w GPUs.")
     parser.add_argument("--a800-gpu", default="auto")
-    parser.add_argument("--a800-port", type=int, help="Attach to a running A800 loopback endpoint instead of starting one.")
+    a800_service = parser.add_mutually_exclusive_group()
+    a800_service.add_argument("--a800-port", type=int,
+                              help="Attach to a running A800 loopback endpoint instead of starting one.")
+    a800_service.add_argument("--a800-max-model-len", type=int, metavar="TOKENS",
+                              help="Context limit for a new A800 service. Defaults to 65536 tokens.")
     parser.add_argument("--dashboard-port", type=int, default=8120)
     parser.add_argument("--a800-host", default="A800")
     parser.add_argument("--sim-host", default="4090w")
@@ -477,6 +491,8 @@ def main():
         parser.error("Use positive code block budgets and distinct nonnegative seeds.")
     if args.workers is not None and args.workers < 1:
         parser.error("--workers requires a positive number of parallel episodes.")
+    if args.a800_max_model_len is not None and args.a800_max_model_len < 1:
+        parser.error("--a800-max-model-len requires a positive token count.")
     if args.resume and any(value is not None for value in (
         args.conditions, args.seeds, args.max_code_blocks, args.task, args.vdm_backend,
     )):
@@ -591,7 +607,7 @@ def run(root, manifest, args):
         qwen_vdm = vdm_backend == "qwen"
         vdm_model = MODEL if qwen_vdm else VDM_MODEL
         shared_vision_tiers = {"M2", "M3"} if qwen_vdm else {"M2"}
-        image_limit = 4 if tiers & shared_vision_tiers else 2
+        image_limit = 4
         cli = find_vdm_cli() if "M3" in tiers and not qwen_vdm else None
         with ExitStack() as stack:
             control = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="capx-tron2-", dir="/tmp")))

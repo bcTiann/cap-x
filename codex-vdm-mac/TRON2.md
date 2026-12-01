@@ -6,15 +6,15 @@
 
 在仿真主机的同一工作目录下准备 `tron2-sim/`、`tron2_manipulation_controller/` 和 `tron2-route2-runtime/`。`tron2-sim/` 是本仓库的检出目录，包含有 TRON2 依赖的 `.venv`。`tron2-route2-runtime/` 存放 `sdk/` 和 `opt/`。资产及运行环境见 [TRON2 开发文档](../docs/tron2.md)。在新批次使用 `--sim-base` 或 `CAPX_TRON2_SIM_BASE` 指定该远端工作目录的绝对路径。
 
-从本仓库根目录运行。若已有 Qwen3.8-27B 服务，用 `--a800-port` 指定它在推理主机上的回环端口。
+从本仓库根目录运行。启动器默认在 A800 的空闲卡上启动本次评测使用的 Qwen 服务。
 
 ```bash
 python3 codex-vdm-mac/run_tron2_mac.py --run-id tron2_m2_01 \
-  --sim-base /path/to/simulation/workspace --a800-port 18089 \
+  --sim-base /path/to/simulation/workspace --a800-base /path/to/inference/workspace \
   --conditions M2 --seeds 3 --max-code-blocks 8
 ```
 
-`M2` 是 `v2:M2` 的简写。默认自动选一张空闲的 4090w GPU，按顺序跑给定的 seeds。`--workers 2 --seeds 1 2 3 4` 会最多同时跑两个 seed，所有试次共用同一个 A800 Qwen 服务。显式使用 `--workers` 时，暂时拿不到卡的试次会等待空闲卡。需要手动指定卡时可用 `--sim-gpu` 或 `--sim-gpus`。
+`M2` 是 `v2:M2` 的简写。默认自动选一张空闲的 4090w GPU，按顺序跑给定的 seeds。`--workers 2 --seeds 1 2 3 4` 会最多同时跑两个仿真试次，所有试次共用同一个 A800 Qwen 服务，推理请求逐条处理。显式使用 `--workers` 时，暂时拿不到卡的试次会等待空闲卡。需要手动指定卡时可用 `--sim-gpu` 或 `--sim-gpus`。
 
 默认任务是 `cube-lift`。选择 `--task cube-stack` 用 TRON2 左臂将红方块叠到绿方块上并松爪。对比 M2 和 M3 时可用相同的 prompt 版本和 seed。
 
@@ -30,7 +30,7 @@ python3 codex-vdm-mac/run_tron2_mac.py --run-id tron2_stack_m2_m3_01 \
 `Ctrl+C` 停止当前运行的试次。使用原 run ID 继续。
 
 ```bash
-python3 codex-vdm-mac/run_tron2_mac.py --resume tron2_m2_01 --a800-port 18089
+python3 codex-vdm-mac/run_tron2_mac.py --resume tron2_m2_01
 ```
 
 续跑沿用 manifest 中的任务、档位、种子、代码预算、差分后端、仿真路径和 GPU 调度。可传入 `--workers` 调整自动并行数，或用 `--sim-gpu auto` 改为串行。结果和录像齐全的 episode 会跳过。未完成的 episode 从重置开始新 attempt，旧 attempt 的产物保存在同一目录。批次记录、汇总和录像位于仓库的 `outputs/tron2_dashboard_runs/<run-id>/`。
@@ -41,7 +41,11 @@ python3 codex-vdm-mac/run_tron2_mac.py --resume tron2_m2_01 --a800-port 18089
 
 配置中的位姿和视场是仿真初值。拿到实际内外参和设备能力后，再用于真机对齐。腕部可选的 `housing_box` 以挂载连杆为坐标系，记录中心 `center_m`、安装朝向 `rpy_rad` 和半边长 `halfsize_m`。默认留空，等实测支架后填入。在直接运行 `tron2_runner/run_python` 时可用 `CAPX_TRON2_CAMERA_RIG` 指向自定义配置。
 
-省略 `--a800-port` 时，启动器选一张空闲的 A800 并启动带视觉的 Qwen3.8-27B Graph + MTP 服务。M2 和使用 Qwen 差分的 M3 会在开跑前用 4 张原分辨率图片做预检，启动器自建的服务会启用对应上限。复用端口也需要通过预检。可用 `--a800-base` 或 `CAPX_A800_BASE` 指定推理主机上的绝对路径。续跑会默认采用 manifest 中保存的值，未设置时使用远端 home。该路径下需要 `pear_official_runtime/` 和 `models/Qwen3.8-27B/`。可用 `--sim-gpu` 和 `--a800-gpu` 指定卡，或用 `--dashboard-port` 指定看板端口。复用的服务由原启动者管理。
+自启动服务使用 Qwen3.8-27B、单卡 BF16、vLLM 0.29.0、原生 FlashInfer 解码、PIECEWISE CUDA Graph 和 MTP5。默认上下文为 65,536 token，单并发、每批最多 8,192 token，支持四张 640×480 图。启动会校验模型上下文和实际解码后端。M2 和使用 Qwen 差分的 M3 会在开跑前用四张原分辨率图片做预检。批次的 `a800.json` 记录启动方式和模型上下文，自启动时也记录推理配置。
+
+可用 `--a800-base` 或 `CAPX_A800_BASE` 指定推理主机上的绝对路径。续跑默认使用 manifest 保存的路径，未设置时使用远端 home。该路径下需要 `pear_official_runtime/` 提供 CUDA 工具链、`models/Qwen3.8-27B/` 提供模型，以及 `capx-runtime/qwen27b-vllm029/` 提供独立的 vLLM 0.29.0 环境。实测环境使用 FlashInfer Python 和 cubin 0.6.18。可用 `--a800-gpu` 指定卡，或用 `--a800-max-model-len` 显式调整自启动服务的上下文。
+
+使用 `--a800-port` 可复用已有的回环端口。复用服务采用原启动者的配置，也需要通过图像预检。
 
 ## 旧 CubeStack M3 记录
 
