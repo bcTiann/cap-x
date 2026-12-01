@@ -4,7 +4,10 @@
 set -e
 
 cd "$(git rev-parse --show-toplevel)"
-mkdir -p logs
+EXPERIMENTS_ROOT=$(python3 -c 'from capx.utils.experiment_paths import experiments_root; print(experiments_root())')
+OUTPUT_DIR="$EXPERIMENTS_ROOT/libero_batch_run"
+LOG_DIR="$EXPERIMENTS_ROOT/logs"
+mkdir -p "$LOG_DIR"
 
 NUM_WORKERS=${1:-4}
 
@@ -39,25 +42,25 @@ if [ "$all_up" = false ]; then
     # SAM3 server (GPU)
     if ! curl -sf -o /dev/null --connect-timeout 2 http://127.0.0.1:8114/ 2>/dev/null; then
         echo "Starting SAM3 on port 8114..."
-        nohup python -m capx.serving.launch_sam3_server --device cuda --port 8114 --host 127.0.0.1 > logs/sam3.log 2>&1 &
+        nohup python -m capx.serving.launch_sam3_server --device cuda --port 8114 --host 127.0.0.1 > "$LOG_DIR/sam3.log" 2>&1 &
     fi
 
     # GraspNet server (GPU)
     if ! curl -sf -o /dev/null --connect-timeout 2 http://127.0.0.1:8115/ 2>/dev/null; then
         echo "Starting GraspNet on port 8115..."
-        nohup python -m capx.serving.launch_contact_graspnet_server --port 8115 --host 127.0.0.1 > logs/graspnet.log 2>&1 &
+        nohup python -m capx.serving.launch_contact_graspnet_server --port 8115 --host 127.0.0.1 > "$LOG_DIR/graspnet.log" 2>&1 &
     fi
 
     # PyRoKi server (CPU)
     if ! curl -sf -o /dev/null --connect-timeout 2 http://127.0.0.1:8116/ 2>/dev/null; then
         echo "Starting PyRoKi on port 8116..."
-        nohup python -m capx.serving.launch_pyroki_server --port 8116 --host 127.0.0.1 --robot panda_description --target-link panda_hand > logs/pyroki.log 2>&1 &
+        nohup python -m capx.serving.launch_pyroki_server --port 8116 --host 127.0.0.1 --robot panda_description --target-link panda_hand > "$LOG_DIR/pyroki.log" 2>&1 &
     fi
 
     # NV inference server
     if ! curl -sf -o /dev/null --connect-timeout 2 http://127.0.0.1:8110/health 2>/dev/null; then
         echo "Starting NV inference on port 8110..."
-        nohup python -m capx.serving.openrouter_server --key-file .openrouterkey --port 8110 > logs/nv_server.log 2>&1 &
+        nohup python -m capx.serving.openrouter_server --key-file .openrouterkey --port 8110 > "$LOG_DIR/nv_server.log" 2>&1 &
     fi
 
     echo "Waiting 30s for servers..."
@@ -78,19 +81,19 @@ echo "=== Launching LIBERO-PRO Evaluation ==="
 echo "6 suites × 10 tasks × 50 trials = 3000 total trials"
 echo "Workers: $NUM_WORKERS"
 echo "Ensemble: Gemini-3-Pro only (3 temps) — fast mode"
-echo "Output: ./outputs/libero_batch_run/"
+echo "Output: $OUTPUT_DIR"
 echo ""
 
 source .venv-libero/bin/activate
 CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
 nohup python -m capx.envs.scripts.run_libero_batch \
     --args.num-workers $NUM_WORKERS \
-    --args.output-dir ./outputs/libero_batch_run \
-    > logs/libero_batch.log 2>&1 &
+    --args.output-dir "$OUTPUT_DIR" \
+    > "$LOG_DIR/libero_batch.log" 2>&1 &
 BATCH_PID=$!
 echo "Batch PID: $BATCH_PID"
 echo ""
 echo "Monitor with:"
-echo "  tail -f logs/libero_batch.log"
-echo "  watch -n 30 'find outputs/libero_batch_run -name \"trial_*\" -type d | wc -l'"
-echo "  watch -n 30 'find outputs/libero_batch_run -name \"*taskcompleted_1*\" -type d | wc -l'"
+printf '  tail -f %q\n' "$LOG_DIR/libero_batch.log"
+printf '  find %q -name "trial_*" -type d | wc -l\n' "$OUTPUT_DIR"
+printf '  find %q -name "*taskcompleted_1*" -type d | wc -l\n' "$OUTPUT_DIR"

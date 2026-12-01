@@ -13,6 +13,7 @@ import pathlib
 import tyro
 from capx.envs.launch import LaunchArgs
 from capx.envs.launch import main as launch_main
+from capx.utils.experiment_paths import experiments_root
 
 # Import Libero to discover tasks
 try:
@@ -52,7 +53,7 @@ class LiberoBatchLaunchArgs:
     server_url: str = "http://127.0.0.1:8110/chat/completions"  # local server
 
     # Output directory base
-    output_dir: str = "./outputs/libero_batch_run"
+    output_dir: str = field(default_factory=lambda: str(experiments_root() / "libero_batch_run"))
 
     # Other LaunchArgs overrides
     temperature: float = 1.0

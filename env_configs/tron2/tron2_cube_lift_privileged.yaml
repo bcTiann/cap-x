@@ -1,0 +1,19 @@
+# Ground-truth cube-pose baseline for an isolated Linux simulation session.
+
+env:
+  _target_: capx.envs.tasks.tron2.tron2_cube_lift.Tron2CubeLiftCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level: tron2_cube_lift_low_level
+    privileged: true
+    enable_render: true
+    apis:
+      - Tron2ControlPrivilegedApi
+
+api_servers: []
+
+record_video: true
+output_dir: ./outputs/tron2_cube_lift_privileged
+
+trials: 1
+num_workers: 1

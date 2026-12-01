@@ -5,25 +5,22 @@ Analyze evaluation outputs and compile reusable skill libraries from successful 
 ## Prerequisites
 
 - OpenRouter proxy running: `uv run --no-sync --active capx/serving/openrouter_server.py --key-file .openrouterkey --port 8110`
-- Evaluation outputs in `outputs/` (from `capx/envs/launch.py`)
+- Evaluation outputs in the sibling `Cap-X-experiments/` directory or the directory set by `CAPX_EXPERIMENTS`.
 
 ## Usage
 
 ```bash
 # 1. Parse outputs → generates analysis.txt, highlights.txt, functions.txt per experiment
-uv run --no-sync --active scripts/skill_library_compilation/parse_outputs.py \
-    --cfg.output-dir outputs/
+uv run --no-sync --active scripts/skill_library_compilation/parse_outputs.py
 
 # 2. Summarize across models and tasks
-uv run --no-sync --active scripts/skill_library_compilation/summarize_analysis.py \
-    --cfg.output-dir outputs/
+uv run --no-sync --active scripts/skill_library_compilation/summarize_analysis.py
 
 # 3. Compile skill library from successful reduced-API experiments
-uv run --no-sync --active scripts/skill_library_compilation/compile_skill_library.py \
-    --cfg.output-dir outputs/
+uv run --no-sync --active scripts/skill_library_compilation/compile_skill_library.py
 ```
 
-Output: `outputs/skill_library.txt` — curated reusable functions for future evaluations.
+The compiled `skill_library.txt` is written to the experiment directory. Pass `--cfg.output-dir` to analyze a particular set of experiments.
 
 ## Utilities
 

@@ -3,11 +3,13 @@ from __future__ import annotations
 import os
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import tyro
 from openai import OpenAI
+
+from capx.utils.experiment_paths import experiments_root
 
 # OpenRouter proxy runs locally — no API key needed for the proxy
 API_KEY = os.environ.get("OPENROUTER_API_KEY", "not-needed-for-local-proxy")
@@ -64,10 +66,10 @@ class Config:
     the most commonly used and helpful reusable skills.
     """
 
-    output_dir: Path = Path("outputs")
+    output_dir: Path = field(default_factory=experiments_root)
     """Path to the outputs root directory."""
     
-    save_path: Path = Path("outputs/skill_library.txt")
+    save_path: Path = field(default_factory=lambda: experiments_root() / "skill_library.txt")
     """Path to save the compiled skill library."""
     
     min_occurrences: int = 2

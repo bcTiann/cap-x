@@ -175,7 +175,7 @@ async def run_trial_async(
         obs["full_prompt"] = copy.deepcopy(obs["full_prompt"])
 
         # Patch LIBERO task language into prompt template
-        from capx.envs.trial import _patch_libero_goal
+        from capx.harness.trial import _patch_libero_goal
         _patch_libero_goal(env, obs)
 
         # Extract the actual (substituted) task prompt for the UI

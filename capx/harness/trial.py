@@ -26,6 +26,7 @@ from PIL import Image
 
 from capx.envs.configs.instantiate import instantiate
 from capx.envs.tasks.base import CodeExecutionEnvBase
+from capx.harness.settings import CameraLabels, DEFAULT_TRIAL_OPTIONS
 
 from capx.llm.client import (
     VLM_MODELS,
@@ -50,9 +51,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from capx.envs.launch import LaunchArgs
-
-
-MULTITURN_LIMIT = 10
 
 # ---------------------------------------------------------------------------
 # Shared formatting helpers
@@ -240,7 +238,10 @@ def _capture_initial_visual_feedback(
     initial_base64, initial_img = _get_visual_feedback(env)
     visual_feedback_imgs.append(initial_img)
     visual_feedback_base64_history.append(initial_base64)
-    task_description = copy.deepcopy(obs["full_prompt"][-1]["content"][0]["text"])
+    cameras = config.get("trial_options", DEFAULT_TRIAL_OPTIONS).cameras
+    task_description = (
+        env.task_goal if cameras else copy.deepcopy(obs["full_prompt"][-1]["content"][0]["text"])
+    )
 
     # Also capture wrist camera image for multiview initial description
     initial_wrist_base64 = None
@@ -261,6 +262,10 @@ def _capture_initial_visual_feedback(
         obs["full_prompt"][-1]["content"][0]["text"] += (
             "\n\nIncluded below is an image of the initial state of the environment."
         )
+        if cameras:
+            obs["full_prompt"][-1]["content"].append({
+                "type": "text", "text": f"Initial RGB view from {cameras.robot}'s {cameras.main}."
+            })
         obs["full_prompt"][-1]["content"].append(
             {"type": "image_url", "image_url": {"url": initial_base64}}
         )
@@ -268,7 +273,10 @@ def _capture_initial_visual_feedback(
             obs["full_prompt"][-1]["content"].append(
                 {
                     "type": "text",
-                    "text": "Included below is an image from the robot's wrist camera.",
+                    "text": (
+                        f"Initial RGB view from {cameras.robot}'s {cameras.wrist}."
+                        if cameras else "Included below is an image from the robot's wrist camera."
+                    ),
                 }
             )
             obs["full_prompt"][-1]["content"].append(
@@ -279,7 +287,7 @@ def _capture_initial_visual_feedback(
     if config["use_img_differencing"] or config.get("use_video_differencing", False):
         description = _describe_initial_scene(
             visual_differencing_args, task_description, initial_base64,
-            wrist_image_base64=initial_wrist_base64,
+            wrist_image_base64=initial_wrist_base64, cameras=cameras,
         )
         feedback = f"The initial state of the environment is described as follows:\n{description}"
         obs["full_prompt"][-1]["content"][0]["text"] += f"\n\n{feedback}"
@@ -294,8 +302,11 @@ def _describe_initial_scene(
     task_description: str,
     image_base64: str,
     wrist_image_base64: str | None = None,
+    cameras: CameraLabels | None = None,
 ) -> str:
     """Query a VLM to describe the initial environment state."""
+    main_label = f"Initial {cameras.main} ({cameras.main_id}):" if cameras else "Main camera view:"
+    wrist_label = f"Initial {cameras.wrist} ({cameras.wrist_id}):" if cameras else "Wrist camera view:"
     user_content: list[dict[str, Any]] = [
         {"type": "text", "text": task_description},
         {
@@ -306,12 +317,12 @@ def _describe_initial_scene(
                 "assumptions. Do *NOT* write any code."
             ),
         },
-        {"type": "text", "text": "Main camera view:"},
+        {"type": "text", "text": main_label},
         {"type": "image_url", "image_url": {"url": image_base64}},
     ]
     if wrist_image_base64 is not None:
         user_content.extend([
-            {"type": "text", "text": "Wrist camera view:"},
+            {"type": "text", "text": wrist_label},
             {"type": "image_url", "image_url": {"url": wrist_image_base64}},
         ])
 
@@ -334,6 +345,7 @@ def _get_visual_differencing_feedback(
     task_description: str,
     visual_feedback_base64_history: list[str],
     wrist_base64_history: list[str] | None = None,
+    cameras: CameraLabels | None = None,
 ) -> str | None:
     """Query a VLM to describe what changed between the two most recent frames.
 
@@ -344,6 +356,8 @@ def _get_visual_differencing_feedback(
     if len(visual_feedback_base64_history) < 2:
         return None
 
+    main_label = f"{cameras.main}, {cameras.main_id}" if cameras else "main camera"
+    wrist_label = f"{cameras.wrist}, {cameras.wrist_id}" if cameras else "wrist camera"
     user_content: list[dict[str, Any]] = [
         {"type": "text", "text": task_description},
         {
@@ -356,17 +370,17 @@ def _get_visual_differencing_feedback(
                 "Do *NOT* write any code.."
             ),
         },
-        {"type": "text", "text": "Previous state (main camera):"},
+        {"type": "text", "text": f"Previous state ({main_label}):"},
         {"type": "image_url", "image_url": {"url": visual_feedback_base64_history[-2]}},
-        {"type": "text", "text": "Current state (main camera):"},
+        {"type": "text", "text": f"Current state ({main_label}):"},
         {"type": "image_url", "image_url": {"url": visual_feedback_base64_history[-1]}},
     ]
 
     if wrist_base64_history and len(wrist_base64_history) >= 2:
         user_content.extend([
-            {"type": "text", "text": "Previous state (wrist camera):"},
+            {"type": "text", "text": f"Previous state ({wrist_label}):"},
             {"type": "image_url", "image_url": {"url": wrist_base64_history[-2]}},
-            {"type": "text", "text": "Current state (wrist camera):"},
+            {"type": "text", "text": f"Current state ({wrist_label}):"},
             {"type": "image_url", "image_url": {"url": wrist_base64_history[-1]}},
         ])
 
@@ -470,11 +484,11 @@ def _query_initial_code(
     args: LaunchArgs,
     config: dict[str, Any],
     obs: dict[str, Any],
-) -> tuple[str, str | None, dict | None]:
+) -> tuple[str, str | None, dict | None, str | None]:
     """Query the model for the initial code generation.
 
     Returns:
-        (raw_code, reasoning, ensemble_data)
+        (raw_code, reasoning, ensemble_data, incomplete_response)
     """
     # Save the initial prompt
     with open(os.path.join(config["output_dir"], "initial_prompt.txt"), "w") as f:
@@ -493,9 +507,10 @@ def _query_initial_code(
             "ensemble_synthesis_txt": out["ensemble_synthesis_txt"],
         }
     else:
-        out = _query_model(args, obs["full_prompt"])
+        options = config.get("trial_options", DEFAULT_TRIAL_OPTIONS).coding_request
+        out = _query_model(args, obs["full_prompt"], options=options)
 
-    return out["content"], out["reasoning"], ensemble_data
+    return out["content"], out["reasoning"], ensemble_data, out.get("incomplete_response")
 
 
 # ---------------------------------------------------------------------------
@@ -532,16 +547,20 @@ def _handle_multi_turn_step(
             differencing with multiview.
 
     Returns:
-        (decision, new_code, reasoning, multiturn_ensemble_entry)
-        where decision is "regenerate", "finish", or "continue".
+        (decision, new_code, reasoning, multiturn_ensemble_entry, decision_prompt).
+        A response cut off before a decision is returned as "response_truncated".
     """
     use_wrist = config.get("use_wrist_camera", False)
+    trial_options = config.get("trial_options", DEFAULT_TRIAL_OPTIONS)
 
-    executed_code = "\n".join(code_blocks[:code_block_idx])
+    stdout, stderr = info_step["stdout"], info_step["stderr"]
+    if trial_options.console_feedback is not None:
+        stdout = trial_options.console_feedback(stdout)
+        stderr = trial_options.console_feedback(stderr)
     complete_multi_turn_prompt = multi_turn_prompt.format(
-        executed_code=executed_code,
-        console_stdout=info_step["stdout"],
-        console_stderr=info_step["stderr"],
+        executed_code="\n".join(code_blocks[:code_block_idx]),
+        console_stdout=stdout,
+        console_stderr=stderr,
     )
 
     if info_step["stderr"] != "":
@@ -578,7 +597,7 @@ def _handle_multi_turn_step(
         # Image-based differencing: pass before/after images to VDM
         differencing_feedback = _get_visual_differencing_feedback(
             visual_differencing_args, task_description, visual_feedback_base64_history,
-            wrist_base64_history=wrist_base64_history,
+            wrist_base64_history=wrist_base64_history, cameras=trial_options.cameras,
         )
 
     # Only pass visual feedback to prompt if visual_feedback is enabled
@@ -600,6 +619,10 @@ def _handle_multi_turn_step(
             is_video_feedback=is_video_feedback,
         )
 
+    if trial_options.cameras and visual_feedback_base64 is not None:
+        wrist_url = wrist_base64_history[-1] if use_wrist and wrist_base64_history else None
+        _label_current_cameras(decision_prompt, visual_feedback_base64, wrist_url, trial_options.cameras)
+
     # Query model
     multiturn_ensemble_entry = None
     if config["use_parallel_ensemble"]:
@@ -614,12 +637,34 @@ def _handle_multi_turn_step(
             "ensemble_synthesis_txt": content.get("ensemble_synthesis_txt", ""),
         }
     else:
-        content = _query_model(args, decision_prompt)
+        content = _query_model(args, decision_prompt, options=trial_options.coding_request)
 
     reasoning = content["reasoning"]
-    decision, new_code = _parse_multi_turn_decision(content["content"])
+    if reason := content.get("incomplete_response"):
+        decision, new_code = "response_truncated", reason
+    else:
+        decision, new_code = _parse_multi_turn_decision(content["content"])
 
     return decision, new_code, reasoning, multiturn_ensemble_entry, decision_prompt
+
+
+def _label_current_cameras(
+    prompt: list[dict], image_url: str, wrist_url: str | None, cameras: CameraLabels,
+) -> None:
+    """Label the current main image and insert the paired wrist snapshot."""
+    content = prompt[-1]["content"]
+    for index in range(len(content) - 1, -1, -1):
+        part = content[index]
+        if part["type"] == "image_url" and part["image_url"]["url"] == image_url:
+            content.insert(index, {
+                "type": "text", "text": f"Current RGB view from {cameras.robot}'s {cameras.main}."
+            })
+            if wrist_url is not None:
+                content[index + 2:index + 2] = [
+                    {"type": "text", "text": f"Current RGB view from {cameras.robot}'s {cameras.wrist}."},
+                    {"type": "image_url", "image_url": {"url": wrist_url}},
+                ]
+            return
 
 
 # ---------------------------------------------------------------------------
@@ -633,6 +678,8 @@ def _run_single_trial(
     config: dict[str, Any],
     multi_turn_prompt: str | None,
     partial_artifacts: dict[str, Any] | None = None,
+    *,
+    timeout_seconds: int | None = None,
 ) -> TrialSummary:
     """Execute a single trial end-to-end.
 
@@ -645,6 +692,7 @@ def _run_single_trial(
     """
     trial_start_time = time.time()
 
+    trial_options = config.get("trial_options", DEFAULT_TRIAL_OPTIONS)
     use_video_diff = config.get("use_video_differencing", False)
     use_wrist = config.get("use_wrist_camera", False)
 
@@ -655,7 +703,7 @@ def _run_single_trial(
     import signal
     remaining = signal.alarm(0)  # cancel current alarm
     if remaining > 0:
-        signal.alarm(1000)  # restart fresh 1000s from now
+        signal.alarm(timeout_seconds or trial_options.timeout_seconds)
     obs["full_prompt"] = copy.deepcopy(obs["full_prompt"])
     _patch_libero_goal(env, obs)
 
@@ -693,6 +741,7 @@ def _run_single_trial(
         temperature=args.temperature,
         reasoning_effort=args.reasoning_effort,
         debug=args.debug,
+        request_options=trial_options.visual_request,
     )
 
     if config["use_img_differencing"] or use_video_diff:
@@ -717,6 +766,7 @@ def _run_single_trial(
                 f"{base64.b64encode(buf.getvalue()).decode('utf-8')}"
             )
 
+    initial_unavailable = None
     # --- 3. Initial code generation ---
     if config["use_oracle_code"]:
         raw_code = env.oracle_code
@@ -725,7 +775,7 @@ def _run_single_trial(
         reasoning = None
         ensemble_data = None
     else:
-        raw_code, reasoning, ensemble_data = _query_initial_code(args, config, obs)
+        raw_code, reasoning, ensemble_data, initial_unavailable = _query_initial_code(args, config, obs)
 
     # Initialize partial artifacts for timeout recovery
     if partial_artifacts is not None:
@@ -747,16 +797,19 @@ def _run_single_trial(
         })
 
     # Parse initial code into blocks
-    initial_blocks = _extract_code(raw_code)
+    initial_blocks = [] if initial_unavailable else _extract_code(raw_code)
     code_blocks.extend(initial_blocks)
     code_block_metadata.extend([{"generation": 0, "regenerated": False}] * len(initial_blocks))
-    all_responses.append({
+    initial_response = {
         "block_idx": [0],
         "code_blocks": initial_blocks,
         "decision": "initial",
         "initial_prompt": copy.deepcopy(obs["full_prompt"]),
         "reasoning": reasoning if reasoning is not None else "",
-    })
+    }
+    if trial_options.coding_request is not None:
+        initial_response["incomplete_response"] = initial_unavailable
+    all_responses.append(initial_response)
 
     with open(os.path.join(config["output_dir"], "all_responses.json"), "w") as f:
         json.dump(all_responses, f)
@@ -768,8 +821,15 @@ def _run_single_trial(
     # --- 4. Execute code blocks (with optional multi-turn) ---
     info_step = {"sandbox_rc": -1, "stdout": "", "stderr": ""}
     reward = 0.0
-    terminated = truncated = False
+    terminated = False
+    truncated = bool(initial_unavailable)
+    if initial_unavailable:
+        print(f"MODEL_OUTPUT_UNAVAILABLE stage=initial reason={initial_unavailable}", flush=True)
+        info_step.update(stderr=initial_unavailable, task_completed=False)
+        if partial_artifacts is not None:
+            partial_artifacts.update(truncated=True, info_step=info_step)
     code_block_idx = 0
+    budget_exhausted = False
 
     # Track whether we're recording frames (for video diff or record_video)
     recording_frames = (
@@ -777,7 +837,7 @@ def _run_single_trial(
         and hasattr(env, "get_video_frame_count")
     )
 
-    while code_block_idx < len(code_blocks) and code_block_idx <= MULTITURN_LIMIT:
+    while code_block_idx < len(code_blocks) and code_block_idx < trial_options.max_code_blocks:
         code = code_blocks[code_block_idx]
         code_block_idx += 1
 
@@ -785,6 +845,15 @@ def _run_single_trial(
         frame_start = env.get_video_frame_count() if recording_frames else 0
 
         obs_next, reward, terminated, truncated, info_step = env.step(code)
+
+        if config.get("record_turn_metrics", False):
+            with open(os.path.join(config["output_dir"], "turn_metrics.jsonl"), "a", encoding="utf-8") as metrics:
+                metrics.write(json.dumps({
+                    "turn": code_block_idx,
+                    "sandbox_rc": info_step.get("sandbox_rc"),
+                    "reward": float(reward),
+                    "task_completed": info_step.get("task_completed"),
+                }) + "\n")
 
         # Record frame index after step
         frame_end = env.get_video_frame_count() if recording_frames else 0
@@ -804,6 +873,18 @@ def _run_single_trial(
         if multi_turn_prompt:
             if "terminated episode" in info_step["stderr"]:
                 truncated = True
+                break
+            if code_block_idx >= trial_options.max_code_blocks:
+                # The final action still contributes diagnostics and an image,
+                # but no further decision can run within the execution budget.
+                if info_step["stderr"]:
+                    stderr_history.append(info_step["stderr"])
+                if visual_feedback_base64_history and hasattr(env, "render"):
+                    _, final_img = _get_visual_feedback(env)
+                    if final_img is not None:
+                        visual_feedback_imgs.append(final_img)
+                budget_exhausted = True
+                print(f"budget_exhausted: executed {code_block_idx} code blocks")
                 break
 
             # Get turn frames for video differencing
@@ -852,9 +933,27 @@ def _run_single_trial(
                 if partial_artifacts is not None:
                     partial_artifacts["num_regenerations"] = num_regenerations
 
+            elif decision == "response_truncated":
+                print(f"MODEL_OUTPUT_UNAVAILABLE stage=decision turn={code_block_idx} reason={new_code}",
+                      flush=True)
+                all_responses.append({
+                    "decision": "response_truncated",
+                    "block_idx": [code_block_idx],
+                    "multi_turn_prompt": decision_prompt if config.get("save_multiturn_prompts", False) else None,
+                    "incomplete_response": new_code,
+                })
+                del code_blocks[code_block_idx:]
+                del code_block_metadata[code_block_idx:]
+                stderr_history.append(new_code)
+                truncated = True
+                if partial_artifacts is not None:
+                    partial_artifacts["truncated"] = True
+                break
+
             elif decision == "finish":
                 all_responses.append({
                     "decision": "finish",
+                    "multi_turn_prompt": decision_prompt if config.get("save_multiturn_prompts", False) else None,
                     "reasoning": mt_reasoning if mt_reasoning is not None else (new_code or ""),
                 })
                 print("Model chose to finish")
@@ -905,6 +1004,8 @@ def _run_single_trial(
         num_regenerations, num_finishes, num_code_blocks,
         stderr_override=stderr,
     )
+    if budget_exhausted:
+        log_lines.append(f"Execution ended at the code block budget ({code_block_idx} executed).")
 
     code_path = _save_trial_artifacts(
         config, trial, info_step["sandbox_rc"], reward,
@@ -915,7 +1016,7 @@ def _run_single_trial(
     )
 
     # Save per-turn and combined videos
-    if recording_frames and turn_frame_ranges:
+    if recording_frames and (turn_frame_ranges or initial_unavailable):
         _save_turn_and_combined_videos(
             env, config, trial, info_step, reward, turn_frame_ranges,
         )

@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict
 
 import tyro
 
 from capx.utils.eval_utils import ExperimentParser, analyze_failures, analyze_highlights, TrialData
+from capx.utils.experiment_paths import experiments_root
 
 # Regex to detect trial directories
 TRIAL_DIR_PATTERN = re.compile(
@@ -139,14 +140,14 @@ class Config:
     """Parse experiment outputs and analyze failures.
     
     Auto-detects directory level and processes accordingly:
-      - outputs/                      → processes all models and experiments
-      - outputs/{model}/              → processes all experiments for that model  
-      - outputs/{model}/{experiment}/ → processes single experiment
+      - experiment root → processes all models and experiments
+      - model directory → processes that model’s experiments
+      - experiment directory → processes one experiment
     
     Analysis is saved as analysis.txt inside each experiment directory.
     """
 
-    output_dir: Path = Path("outputs_multimodel")
+    output_dir: Path = field(default_factory=experiments_root)
     """Path to outputs root, model directory, or experiment directory."""
     
     workers: int = 10

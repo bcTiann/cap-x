@@ -127,3 +127,28 @@ if _libero_available:
     register_api("FrankaLiberoApi", lambda env: FrankaLiberoApi(env, use_sam3=True))
     register_api("FrankaLiberoApiReduced", FrankaLiberoApiReduced)
     register_api("FrankaLiberoApiReducedSkillLibrary", FrankaLiberoApiReducedSkillLibrary)
+
+try:
+    from .tron2.control_privileged import Tron2ControlPrivilegedApi
+    register_api("Tron2ControlPrivilegedApi", Tron2ControlPrivilegedApi)
+except ImportError as exc:
+    print(f"TRON2 privileged API not available, skipping: {exc}")
+
+try:
+    from .tron2.control_cgn import Tron2ControlCgnOnlyApi
+    register_api("Tron2ControlCgnOnlyApi", Tron2ControlCgnOnlyApi)
+except ImportError as exc:
+    print(f"TRON2 CGN-only API not available, skipping: {exc}")
+
+try:
+    from .tron2.control_reduced import Tron2ControlReducedApi, Tron2ControlReducedExamplelessApi
+    register_api("Tron2ControlReducedApi", Tron2ControlReducedApi)
+    register_api("Tron2ControlReducedExamplelessApi", Tron2ControlReducedExamplelessApi)
+except ImportError as exc:
+    print(f"TRON2 reduced APIs not available, skipping: {exc}")
+
+try:
+    from .tron2.control_rgbd import Tron2RgbdNoCgnHighApi
+    register_api("Tron2RgbdNoCgnHighApi", Tron2RgbdNoCgnHighApi)
+except ImportError as exc:
+    print(f"TRON2 RGB-D API not available, skipping: {exc}")

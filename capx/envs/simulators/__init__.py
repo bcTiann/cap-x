@@ -1,4 +1,6 @@
 # import all environments here to register them!
+from functools import partial
+
 from capx.envs.base import list_envs, register_env
 
 
@@ -68,3 +70,15 @@ except Exception:
     # import traceback
     print("R1Pro not installed!")
     # traceback.print_exc()
+
+try:
+    from .tron2_cube_lift import Tron2CubeLiftLowLevel, with_onboard_cameras
+    from .tron2_cube_stack import Tron2CubeStackLowLevel
+
+    register_env("tron2_cube_lift_low_level", Tron2CubeLiftLowLevel)
+    register_env("tron2_cube_lift_onboard", partial(with_onboard_cameras, Tron2CubeLiftLowLevel))
+    register_env("tron2_cube_stack_onboard", partial(with_onboard_cameras, Tron2CubeStackLowLevel))
+except Exception:
+    import traceback
+    print("TRON2 simulator not available!")
+    traceback.print_exc()

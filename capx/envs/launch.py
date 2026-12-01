@@ -9,10 +9,10 @@ Execution flow::
 
     main()
       ├─ _run_web_ui()            (interactive browser mode)
-      └─ _run_headless_trials()   (CLI batch mode)  [in capx.envs.runner]
+      └─ _run_headless_trials()   (CLI batch mode)  [in capx.harness.runner]
            ├─ _run_trial_batch()  (sequential)
            └─ run_parallel_*()    (multi-worker)
-                └─ _run_single_trial()  [in capx.envs.trial]
+                └─ _run_single_trial()  [in capx.harness.trial]
 """
 
 from __future__ import annotations
@@ -202,7 +202,7 @@ def _run_web_ui(args: LaunchArgs, config: dict[str, Any]) -> None:
 
 def main(args: LaunchArgs) -> None:
     """Load config and dispatch to web UI or headless trial execution."""
-    from capx.envs.runner import _run_headless_trials, _start_api_servers, _stop_api_servers
+    from capx.harness.runner import _run_headless_trials, _start_api_servers, _stop_api_servers
 
     start_time = time.time()
     env_factory, config, api_servers = _load_config(args)

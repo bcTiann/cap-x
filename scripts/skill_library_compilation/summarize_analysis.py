@@ -9,6 +9,8 @@ from pathlib import Path
 import tyro
 from openai import OpenAI
 
+from capx.utils.experiment_paths import experiments_root
+
 # OpenRouter proxy runs locally — no API key needed for the proxy
 API_KEY = os.environ.get("OPENROUTER_API_KEY", "not-needed-for-local-proxy")
 
@@ -67,10 +69,10 @@ class Config:
       - Per-task summaries (task challenges across models)
     """
 
-    output_dir: Path = Path("outputs")
+    output_dir: Path = field(default_factory=experiments_root)
     """Path to the outputs root directory."""
     
-    save_dir: Path = Path("outputs/summaries")
+    save_dir: Path = field(default_factory=lambda: experiments_root() / "summaries")
     """Directory to save summary files."""
     
     skip_existing: bool = True

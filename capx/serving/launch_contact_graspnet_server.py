@@ -537,11 +537,14 @@ def main(device: str = "cuda", port: int = 8115, host: str = "127.0.0.1"):
     global_config = load_contact_graspnet_config(Path(model_checkpoint_dir).parent)
 
     logger.info("Building GraspNet model...")
-    _GRASP_ESTIMATOR = GraspEstimator(global_config)
+    estimator = GraspEstimator(global_config)
 
-    logger.info(f"Loading weights from {model_checkpoint_dir}")
-    checkpoint = torch.load(os.path.join(model_checkpoint_dir, "model.pt"), weights_only=False)
-    _GRASP_ESTIMATOR.model.load_state_dict(checkpoint["model"], strict=True)
+    checkpoint_path = Path(model_checkpoint_dir) / "model.pt"
+    logger.info(f"Loading weights from {checkpoint_path}")
+    # The upstream checkpoint includes NumPy training metadata alongside the model.
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    estimator.model.load_state_dict(checkpoint["model"], strict=True)
+    _GRASP_ESTIMATOR = estimator
 
     logger.info(f"GraspNet Service initialized on {device}. Starting Uvicorn...")
     uvicorn.run(app, host=host, port=port)

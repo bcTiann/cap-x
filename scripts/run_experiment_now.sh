@@ -22,7 +22,11 @@ echo "Config: improved prompt (goto_pose, Molmo-first, flat code)"
 echo "Workers: 2"
 echo ""
 
-rm -rf outputs/experiment_improved 2>/dev/null
+EXPERIMENTS_ROOT=$(python3 -c 'from capx.utils.experiment_paths import experiments_root; print(experiments_root())')
+mkdir -p "$EXPERIMENTS_ROOT"
+OUTPUT_DIR=$(mktemp -d "$EXPERIMENTS_ROOT/experiment_improved.XXXXXXXX")
+LOG_PATH="$OUTPUT_DIR/experiment.log"
+echo "Output: $OUTPUT_DIR"
 
 source .venv-libero/bin/activate
 MUJOCO_GL=egl TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
@@ -30,13 +34,13 @@ python -m capx.envs.scripts.run_libero_batch \
     --args.suites libero_object_swap \
     --args.num-workers 2 \
     --args.total-trials 5 \
-    --args.output-dir ./outputs/experiment_improved \
-    2>&1 | tee logs/experiment_improved.log &
+    --args.output-dir "$OUTPUT_DIR" \
+    2>&1 | tee "$LOG_PATH" &
 
 BATCH_PID=$!
 echo "Batch PID: $BATCH_PID"
 echo ""
 echo "Monitor:"
-echo "  tail -f logs/experiment_improved.log"
-echo "  watch -n 30 'find outputs/experiment_improved -name \"trial_*\" -type d | wc -l'"
-echo "  watch -n 30 'find outputs/experiment_improved -name \"*taskcompleted_1*\" -type d | wc -l'"
+printf '  tail -f %q\n' "$LOG_PATH"
+printf '  find %q -name "trial_*" -type d | wc -l\n' "$OUTPUT_DIR"
+printf '  find %q -name "*taskcompleted_1*" -type d | wc -l\n' "$OUTPUT_DIR"

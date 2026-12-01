@@ -9,7 +9,9 @@ cd "$(git rev-parse --show-toplevel)"
 SUITE="libero_goal_swap"
 TRIALS=10
 WORKERS=2
-OUTPUT_DIR="./outputs/experiment_privileged_goal"
+EXPERIMENTS_ROOT=$(python3 -c 'from capx.utils.experiment_paths import experiments_root; print(experiments_root())')
+OUTPUT_DIR="$EXPERIMENTS_ROOT/experiment_privileged_goal"
+LOG_DIR="$EXPERIMENTS_ROOT/logs"
 CONFIG_BASE="env_configs/libero_pick_place/franka_libero_pick_place_privileged.yaml"
 MODEL="google/gemini-3.1-pro-preview"
 SERVER_URL="http://127.0.0.1:8110/chat/completions"
@@ -42,8 +44,9 @@ fi
 if [ "$MISSING" = true ]; then
     echo ""
     echo "ERROR: Required servers are not running."
-    echo "Start PyRoKi:  nohup python -m capx.serving.launch_pyroki_server --port 8116 --host 127.0.0.1 --robot panda_description --target-link panda_hand > logs/pyroki.log 2>&1 &"
-    echo "Start NV LLM:  nohup python -m capx.serving.openrouter_server --key-file .openrouterkey --port 8110 > logs/nv_server.log 2>&1 &"
+    printf 'Create log directory: mkdir -p %q\n' "$LOG_DIR"
+    printf 'Start PyRoKi: nohup python -m capx.serving.launch_pyroki_server --port 8116 --host 127.0.0.1 --robot panda_description --target-link panda_hand > %q 2>&1 &\n' "$LOG_DIR/pyroki.log"
+    printf 'Start NV LLM: nohup python -m capx.serving.openrouter_server --key-file .openrouterkey --port 8110 > %q 2>&1 &\n' "$LOG_DIR/nv_server.log"
     exit 1
 fi
 
@@ -51,21 +54,24 @@ echo ""
 echo "=== All servers healthy ==="
 
 # Create a stripped config without api_servers (servers already running)
-mkdir -p "$OUTPUT_DIR" logs
+mkdir -p "$OUTPUT_DIR" "$LOG_DIR"
 STRIPPED_CONFIG="$OUTPUT_DIR/privileged_no_servers.yaml"
 
 source .venv-libero/bin/activate
 
-python3 -c "
+python3 - "$CONFIG_BASE" "$STRIPPED_CONFIG" <<'PY_CONFIG'
+import sys
 import yaml
-with open('$CONFIG_BASE') as f:
+
+config_base, stripped_config = sys.argv[1:]
+with open(config_base) as f:
     config = yaml.safe_load(f)
 # Remove api_servers to avoid port-bind conflict with already-running servers
 config.pop('api_servers', None)
-with open('$STRIPPED_CONFIG', 'w') as f:
+with open(stripped_config, 'w') as f:
     yaml.dump(config, f)
-print(f'Stripped config written to $STRIPPED_CONFIG')
-"
+print(f'Stripped config written to {stripped_config}')
+PY_CONFIG
 
 echo ""
 echo "=== Launching $SUITE with privileged config ==="

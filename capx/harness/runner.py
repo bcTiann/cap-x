@@ -2,7 +2,7 @@
 
 Handles batch execution, parallel worker dispatch, retry logic, and
 wall-clock timeouts for running code-generation trials.  The actual
-single-trial execution lives in :mod:`capx.envs.trial`.
+single-trial execution lives in :mod:`capx.harness.trial`.
 """
 
 from __future__ import annotations
@@ -19,7 +19,8 @@ from tqdm import tqdm
 
 from capx.envs.configs.instantiate import instantiate
 from capx.envs.tasks.base import CodeExecutionEnvBase
-from capx.envs.trial import (
+from capx.harness.settings import DEFAULT_TRIAL_OPTIONS
+from capx.harness.trial import (
     _annotate_code_blocks,
     _build_log_lines,
     _run_single_trial,
@@ -36,7 +37,7 @@ from capx.utils.parallel_eval import run_parallel_with_setup
 # Constants
 # ---------------------------------------------------------------------------
 
-TRIAL_TIMEOUT_SECONDS = 1000
+TRIAL_TIMEOUT_SECONDS = DEFAULT_TRIAL_OPTIONS.timeout_seconds
 MAX_TRIAL_RETRIES = 3
 
 
@@ -209,7 +210,6 @@ def _run_trial_with_retries(
                 args=args,
                 config=config,
                 multi_turn_prompt=multi_turn_prompt,
-                timeout_s=TRIAL_TIMEOUT_SECONDS,
                 raise_on_timeout=not is_last_attempt,
             )
         except TimeoutError:
@@ -277,11 +277,12 @@ def _run_single_trial_with_timeout(
     args,
     config: dict[str, Any],
     multi_turn_prompt: str | None,
-    timeout_s: float,
+    timeout_s: float | None = None,
     raise_on_timeout: bool = False,
 ) -> TrialSummary:
     """Run a single trial with a wall-clock timeout via SIGALRM."""
-    timeout_seconds = max(1, int(timeout_s))
+    trial_options = config.get("trial_options", DEFAULT_TRIAL_OPTIONS)
+    timeout_seconds = trial_options.timeout_seconds if timeout_s is None else max(1, int(timeout_s))
     timed_out = False
 
     def _timeout_handler(signum: int, frame) -> None:  # type: ignore[override]
@@ -294,7 +295,8 @@ def _run_single_trial_with_timeout(
     partial_artifacts: dict[str, Any] = {}
     try:
         return _run_single_trial(
-            env, trial, args, config, multi_turn_prompt, partial_artifacts=partial_artifacts
+            env, trial, args, config, multi_turn_prompt,
+            partial_artifacts=partial_artifacts, timeout_seconds=timeout_seconds,
         )
     except BaseException as exc:
         is_timeout = timed_out or isinstance(exc, TimeoutError)

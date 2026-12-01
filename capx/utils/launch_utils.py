@@ -22,6 +22,7 @@ from PIL import Image
 
 from capx.envs.configs.instantiate import instantiate
 from capx.envs.configs.loader import DictLoader
+from capx.utils.experiment_paths import experiments_root
 
 # Re-export LLM client symbols for backward compatibility
 from capx.llm.client import (  # noqa: F401
@@ -114,6 +115,14 @@ def _load_config(args: LaunchArgs) -> tuple[Any, dict[str, Any], list]:
         if current_value == cli_default and field in configs_dict:
             setattr(args, field, configs_dict[field])
 
+    output_dir = args.output_dir
+    if output_dir is None:
+        output_dir = configs_dict.get("output_dir")
+        if output_dir:
+            configured_path = Path(output_dir)
+            if configured_path.parts[:1] == ("outputs",):
+                output_dir = str(experiments_root().joinpath(*configured_path.parts[1:]))
+
     # Build merged config dict (CLI args override YAML)
     merged_config = {
         "total_trials": args.total_trials
@@ -125,9 +134,7 @@ def _load_config(args: LaunchArgs) -> tuple[Any, dict[str, Any], list]:
         "record_video": args.record_video
         if args.record_video is not None
         else configs_dict.get("record_video", False),
-        "output_dir": args.output_dir
-        if args.output_dir is not None
-        else configs_dict.get("output_dir", None),
+        "output_dir": output_dir,
         "use_oracle_code": args.use_oracle_code
         if args.use_oracle_code is not None
         else configs_dict.get("use_oracle_code", False),

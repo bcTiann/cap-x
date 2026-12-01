@@ -12,7 +12,7 @@ import json
 import os
 import random
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -86,6 +86,24 @@ def is_openrouter_model(model: str) -> bool:
     return model.startswith("openrouter/") or model in OPENROUTER_MODELS
 
 
+@dataclass(frozen=True)
+class ModelRequestOptions:
+    """Overrides for calls to one model endpoint."""
+
+    timeout_seconds: int = 200
+    payload_overrides: dict[str, Any] | None = None
+    log_usage: bool = False
+    detect_truncation: bool = False
+    post: Callable[..., requests.Response] | None = None
+
+    def __post_init__(self) -> None:
+        if self.timeout_seconds < 1:
+            raise ValueError("Model request timeout must be positive")
+
+
+DEFAULT_MODEL_REQUEST_OPTIONS = ModelRequestOptions()
+
+
 @dataclass
 class ModelQueryArgs:
     """Arguments for querying a model."""
@@ -97,6 +115,7 @@ class ModelQueryArgs:
     max_tokens: int = 4096
     reasoning_effort: str = "medium"
     debug: bool = False
+    request_options: ModelRequestOptions | None = None
 
 
 def collapse_text_image_inputs(messages: list[dict]) -> list[dict]:
@@ -177,15 +196,24 @@ def _completions_to_responses_convert_prompt(prompt: list[dict]) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def query_model(args: "LaunchArgs | ModelQueryArgs", prompt: list[dict]) -> str:
+def query_model(
+    args: LaunchArgs | ModelQueryArgs,
+    prompt: list[dict],
+    *,
+    options: ModelRequestOptions | None = None,
+) -> dict[str, Any]:
     """Query vLLM server for code generation.
 
     Args:
         args: Configuration with server URL and model settings
         prompt: Full prompt containing environment observation and possibly multi-turn decision prompt
+        options: Settings for this model request, if supplied by the evaluation.
     Returns:
-        Model response content
+        The model content, reasoning, and detected incomplete response if applicable.
     """
+
+    options = options or getattr(args, "request_options", None) or DEFAULT_MODEL_REQUEST_OPTIONS
+    post = options.post or requests.post
 
     # Route OpenRouter models to the OpenRouter proxy server
     if is_openrouter_model(args.model):
@@ -236,6 +264,20 @@ def query_model(args: "LaunchArgs | ModelQueryArgs", prompt: list[dict]) -> str:
             "max_tokens": args.max_tokens,
             "messages": prompt,
         }
+    if options.payload_overrides:
+        payload.update(options.payload_overrides)
+    if options.detect_truncation:
+        images = sum(
+            part.get("type") == "image_url"
+            for message in payload.get("messages", [])
+            for part in message.get("content", [])
+            if isinstance(part, dict)
+        )
+        print(
+            f"MODEL_INPUT model={args.model} images={images} max_tokens={args.max_tokens} "
+            f"thinking_budget={payload.get('thinking_token_budget')}",
+            flush=True,
+        )
     headers = {"Content-Type": "application/json"}
     if args.api_key:
         headers["Authorization"] = f"Bearer {args.api_key}"
@@ -244,16 +286,16 @@ def query_model(args: "LaunchArgs | ModelQueryArgs", prompt: list[dict]) -> str:
     start_time = time.time()
 
     # keep calling until it works
-    response = requests.post(
-        server_url, headers=headers, data=json.dumps(payload), timeout=200
+    response = post(
+        server_url, headers=headers, data=json.dumps(payload), timeout=options.timeout_seconds
     )
     retry = 1
     while response.status_code in [404, 500, 502, 503, 504]:
         sleep_time = 240 + random.uniform(-90, 90)
         print(f"Retry {retry}. Model query failed with status code {response.status_code}. Error: {response.text}. Retrying in {sleep_time} seconds...")
         time.sleep(sleep_time)
-        response = requests.post(
-            server_url, headers=headers, data=json.dumps(payload), timeout=200
+        response = post(
+            server_url, headers=headers, data=json.dumps(payload), timeout=options.timeout_seconds
         )
         retry += 1
 
@@ -261,6 +303,18 @@ def query_model(args: "LaunchArgs | ModelQueryArgs", prompt: list[dict]) -> str:
     print(f"Time taken to query model: {end_time - start_time:.2f} seconds")
     response.raise_for_status()
     body = response.json()
+    choices = body.get("choices")
+    if options.log_usage and choices:
+        choice = choices[0]
+        message = choice.get("message", {})
+        thought = message.get("reasoning") or message.get("reasoning_content") or ""
+        print("MODEL_RESPONSE " + json.dumps({
+            "model": args.model,
+            "finish_reason": choice.get("finish_reason"),
+            "reasoning_chars": len(thought),
+            "answer_chars": len(message.get("content") or ""),
+            "usage": body.get("usage"),
+        }), flush=True)
     out = {}
     if args.debug:
         print(json.dumps(body, indent=2))
@@ -275,7 +329,17 @@ def query_model(args: "LaunchArgs | ModelQueryArgs", prompt: list[dict]) -> str:
         out["reasoning"] = body.get("choices")[0].get("message").get("reasoning", None)
     else:
         out["reasoning"] = None
-    return out  # type: ignore[return-value]
+    if (
+        options.detect_truncation
+        and choices
+        and choices[0].get("finish_reason") == "length"
+        and not (out["content"] or "").strip()
+    ):
+        out["content"] = ""
+        out["incomplete_response"] = (
+            "Model response was truncated at its token limit without final code or a decision."
+        )
+    return out
 
 
 def query_model_streaming(
@@ -322,6 +386,10 @@ def query_model_streaming(
             "stream": True,
         }
 
+    options = getattr(args, "request_options", None) or DEFAULT_MODEL_REQUEST_OPTIONS
+    if options.payload_overrides:
+        payload.update(options.payload_overrides)
+    post = options.post or requests.post
     headers = {"Content-Type": "application/json"}
     if args.api_key:
         headers["Authorization"] = f"Bearer {args.api_key}"
@@ -333,11 +401,11 @@ def query_model_streaming(
 
     start_time = time.time()
 
-    with requests.post(
+    with post(
         args.server_url,
         headers=headers,
         data=json.dumps(payload),
-        timeout=200,
+        timeout=options.timeout_seconds,
         stream=True,
     ) as response:
         response.raise_for_status()
