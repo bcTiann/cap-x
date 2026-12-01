@@ -70,9 +70,11 @@ evaluations also write there. Use `CAPX_EXPERIMENTS` to change the default root.
   `capx/assets/tron2/DACH_TRON2A/`. Symlinks are suitable for a shared asset source.
 - The Linux Python environment needs MuJoCo, SAM3, Contact-GraspNet, and the tested
   `limxsdk 4.1.2` wheel. Set `TRON2_SDK_DIR` if the wheel is unpacked outside the
-  environment. The CGN server resolves the model at
+  environment. The SAM3 server accepts a local `checkpoints/sam3/sam3.pt`.
+  Link the weight from your model store before running in the isolated namespace.
+  The CGN server resolves the model at
   `capx/third_party/contact_graspnet_pytorch/checkpoints/contact_graspnet/checkpoints/model.pt`.
-  Populate that path and the SAM3 cache before launching inside the private network.
+  Stage that checkpoint before starting a CGN run.
 - The test `/opt` fixture contains the simulated controller configuration. Keep it
   beside the SDK and controller pack. The launcher mounts it only inside the
   private mount namespace. On 4090w it lives at `~/btian/tron2-route2-runtime/opt`.

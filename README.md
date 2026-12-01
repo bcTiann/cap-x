@@ -36,7 +36,9 @@ Shankar Sastry<sup>2</sup>, Yuke Zhu<sup>1</sup>, Ken Goldberg<sup>&dagger;,2</s
 CaP-X uses [uv](https://docs.astral.sh/uv/) for dependency management. Requires **Python 3.10** and a **CUDA-capable GPU**.
 
 ```bash
-git clone --recurse-submodules https://github.com/capgym/cap-x && cd cap-x
+git clone --recurse-submodules https://github.com/bcTiann/cap-x.git Cap-X
+cd Cap-X
+git remote add upstream https://github.com/capgym/cap-x.git
 
 # Or if already cloned without --recurse-submodules:
 git submodule update --init --recursive
@@ -111,6 +113,9 @@ uv sync --extra curobo           # cuRobo GPU-accelerated IK & motion planning (
 LimX TRON2 uses the same evaluation harness as Franka and R1Pro. See the
 [TRON2 development and evaluation guide](docs/tron2.md) for controller setup,
 RGB-D and CGN evaluations, and the dashboard.
+
+Headless runs write to `Cap-X-experiments/` beside the checkout by default.
+Set `CAPX_EXPERIMENTS` for a different experiment directory.
 
 ### 1. Perception servers (auto-launched)
 
