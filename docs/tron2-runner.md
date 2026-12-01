@@ -59,4 +59,6 @@ python3 -m capx.web.dashboard --evaluation-dir /path/to/evaluation --port 8120
 
 通过机器配置的 `a800_base` 或参数 `--a800-base` 指定推理主机上的工作目录。目录中需要 `pear_official_runtime/` 提供 CUDA 工具链、`models/Qwen3.8-27B/` 提供模型，以及 `capx-runtime/qwen27b-vllm029/` 提供独立的 vLLM 0.29.0 环境。实测环境使用 FlashInfer Python 和 cubin 0.6.18。可用 `--a800-gpu` 指定卡，或用 `--a800-max-model-len` 显式调整自启动服务的上下文。
 
+冷启动需要加载权重并编译 CUDA 图，默认最多等待 20 分钟。
+
 使用 `--a800-port` 可复用已有的回环端口。复用服务采用原启动者的配置，也需要通过图像预检。

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 gpu_request=${1:-auto}
-startup_seconds=${CAPX_A800_STARTUP_SECONDS:-480}
+startup_seconds=${CAPX_A800_STARTUP_SECONDS:-1200}
 image_limit=${3:-4}
 max_model_len=${4:-${CAPX_A800_MAX_MODEL_LEN:-65536}}
 if (( $# > 4 )) || [[ $gpu_request != auto && ! $gpu_request =~ ^[0-9]+$ ]] ||
