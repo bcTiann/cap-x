@@ -5,7 +5,7 @@
 
 ### A Framework for Benchmarking and Improving Coding Agents for Robot Manipulation
 
-[Project Page](https://capgym.github.io/) &ensp;|&ensp; [Paper](https://arxiv.org/abs/2603.22435) 
+[Project Page](https://capgym.github.io/) &ensp;|&ensp; [Paper](https://arxiv.org/abs/2603.22435)
 
 **Max Fu<sup>&#42;,1,2</sup>, Justin Yu<sup>&#42;,2</sup>, Karim El-Refai<sup>&#42;,2</sup>, Ethan Kou<sup>&#42;,2</sup>, Haoru Xue<sup>&#42;,1,2</sup>,
 Huang Huang<sup>3</sup>, Wenli Xiao<sup>4</sup>, Guanzhi Wang<sup>1</sup>, Fei-Fei Li<sup>3</sup>, Guanya Shi<sup>4</sup>, Jiajun Wu<sup>3</sup>,
@@ -42,37 +42,7 @@ Shankar Sastry<sup>2</sup>, Yuke Zhu<sup>1</sup>, Ken Goldberg<sup>&dagger;,2</s
 
 ### 1. 部署架构：Mac / 4090w / A800
 
-```mermaid
-flowchart TB
-    Repo["GitHub: bcTiann/cap-x · main"]
-    subgraph Mac["Mac · 开发与实验管理"]
-        direction TB
-        MC["Cap-X/ · 普通 clone"]
-        MD["Cap-X-experiments/ · 配置、日志、录像"]
-        ML["Launcher / Dashboard / Notebook"]
-        MC --> ML
-        ML --> MD
-    end
-    subgraph Sim["4090w · 仿真与控制"]
-        direction TB
-        SC["Cap-X/ · 普通 clone"]
-        SR["MuJoCo / LimX Controller / SAM3 / CGN"]
-        SD["Cap-X-experiments/ · 实验产物"]
-        SC --> SR
-        SR --> SD
-    end
-    subgraph Model["A800 · VLM 推理"]
-        Q["Qwen3.8-27B / vLLM"]
-        P["64K context · MTP5 · Native FlashInfer"]
-        Q --- P
-    end
-    Repo --> MC
-    Repo --> SC
-    ML <-->|SSH 调度与事件回传| SR
-    SR <-->|OpenAI-compatible API| Q
-```
-
-Mac 与 4090w 使用同一个正式仓库的独立 clone；实验开始前应对齐代码版本，启动器会检查并记录代码 provenance。A800 只负责模型推理，不是第三套 CaP-X 开发工作区。
+Mac 负责开发、实验启动、Notebook 和 Dashboard；4090w 负责仿真、LimX 控制器及感知服务。两台机器使用同一个正式仓库的独立 clone；实验开始前应对齐代码版本，启动器会检查并记录代码 provenance。A800 只负责模型推理，不是第三套 CaP-X 开发工作区。
 
 ```text
 # Mac 用户主目录、4090w 工作目录
@@ -140,35 +110,7 @@ Cap-X/
 
 ### 3. 共享 Harness、机器人接口与任务环境
 
-```mermaid
-flowchart TB
-    VLM["VLM / Coding Agent"]
-    LLM["llm/client.py · Model API"]
-    subgraph H["Shared Harness · capx/harness/"]
-        R["runner.py · 调度"]
-        T["trial.py · Agent Loop"]
-        S["settings.py · 配置"]
-        R --> T
-        S --> T
-    end
-    E["envs/tasks/ · Prompt / Python execution / observation"]
-    I["integrations/ · 注册的机器人与感知 API"]
-    B["envs/simulators/ · 物理环境与 Reward"]
-    F["Franka · Robosuite / LIBERO / Real"]
-    G["R1Pro · BEHAVIOR"]
-    TR["TRON2 · MuJoCo + LimX Controller"]
-    VLM <--> LLM
-    LLM <--> T
-    T <-->|env.step(code)| E
-    E --> I
-    E --> B
-    I <--> B
-    B --- F
-    B --- G
-    B --- TR
-```
-
-三个核心职责不应混淆：Harness 决定何时询问模型、执行代码和反馈；任务环境决定任务描述、API 集合和执行语义；机器人 integration 实现具体的感知与动作，底层环境提供状态及奖励。上图表示模块职责与交互关系，不是每个函数的精确调用图。
+三个核心职责不应混淆：Harness 决定何时询问模型、执行代码和反馈；任务环境决定任务描述、API 集合和执行语义；机器人 integration 实现具体的感知与动作，底层环境提供状态及奖励。
 
 #### 3.1 [capx/harness/](capx/harness/)：Agent Loop
 
@@ -178,27 +120,7 @@ flowchart TB
 | [trial.py](capx/harness/trial.py) | 初始代码生成、逐代码块执行、多轮决策、视觉差分、日志与视频 |
 | [settings.py](capx/harness/settings.py) | `TrialOptions`：超时、代码块预算、模型请求参数、相机标签、console feedback |
 
-```mermaid
-flowchart TD
-    A["Reset environment"]
-    B["Build initial prompt · task / API docs / observations"]
-    C["Query VLM · extract Python code"]
-    D["Execute one code block · env.step(code)"]
-    E["Collect observations / stdout / stderr / reward"]
-    F{"Multi-turn decision available within budget?"}
-    G["Build feedback prompt · images or visual differencing if enabled"]
-    H{"Model decision"}
-    Z["Finalize trial · reward / code / logs / video"]
-    A --> B --> C --> D --> E --> F
-    F -->|Yes| G --> H
-    H -->|REGENERATE| C2["Extract replacement code"] --> D
-    H -->|FINISH or stop| Z
-    F -->|No| J{"Any remaining executable code within budget?"}
-    J -->|Yes| D
-    J -->|No| Z
-```
-
-核心入口是 `_run_single_trial()`（`trial.py`）。模型的输出是 Python 代码，而不是直接的关节指令。具体 Prompt 组成及 Python 执行还分布在 `envs/tasks/base.py`、任务类和 `utils/launch_utils.py`；Harness 目录并不包含所有 Agent 逻辑。Oracle 评测可以跳过模型生成；超时、异常与输出截断也可能提前结束试次。
+核心入口是 `_run_single_trial()`（`trial.py`）。每次试验先 reset 环境、构建 Prompt 并请求模型生成代码，再执行代码块、收集反馈。多轮模式下，模型根据反馈选择继续生成代码或结束；最终保存 Reward、代码、日志和录像。模型的输出是 Python 代码，而不是直接的关节指令。具体 Prompt 组成及 Python 执行还分布在 `envs/tasks/base.py`、任务类和 `utils/launch_utils.py`；Harness 目录并不包含所有 Agent 逻辑。Oracle 评测可以跳过模型生成；超时、异常与输出截断也可能提前结束试次。
 
 #### 3.2 [capx/integrations/](capx/integrations/)：机器人与工具 API
 
@@ -252,23 +174,7 @@ TRON2 RGB-D 模式使用 [Tron2RgbdNoCgnHighApi](capx/integrations/tron2/control
 | `cameras.py` / `tron2_camera_rig.json` | 相机模型与配置 |
 | `model_feedback.py` / `trial_telemetry.py` | 模型反馈与试次遥测 |
 
-默认运动后端为本地规划 + ServoJ（300 Hz）；MoveJ 和 MoveP 仍可通过配置选择。以下是默认后端的逻辑调用链：
-
-```mermaid
-flowchart TD
-    A["goto_pose_left · control_rgbd.py"]
-    B["left_motion.py · TCP target"]
-    C["grasp_feasibility.py · local IK / path"]
-    D["servoj.py + servoj_trajectory.py · resample at 300 Hz"]
-    E["official_client.py · ServoJ"]
-    F["LimX Controller"]
-    G["motor_sim.py · motor command to torque"]
-    H["MuJoCo · physics step"]
-    A --> B --> C --> D --> E --> F --> G --> H
-    H -. measured joint state .-> G
-    G -. SDK feedback .-> F
-    H -. measured TCP .-> B
-```
+默认运动后端为本地规划 + ServoJ（300 Hz）；MoveJ 和 MoveP 仍可通过配置选择。默认调用链从 `control_rgbd.py` 的 `goto_pose_left()` 进入 `left_motion.py`，经 `grasp_feasibility.py` 求解关节路径，再由 `servoj.py` 和 `servoj_trajectory.py` 重采样并发送 ServoJ 指令。LimX 控制器通过 SDK 与 `motor_sim.py` 交互，后者计算力矩并由 MuJoCo 推进物理状态。
 
 TCP 位置采用 `base_Link` 坐标系（米），四元数采用 WXYZ 顺序。运动结束后验证测得的 TCP；可选碰撞 observer 可以中断流式执行。提方块、叠方块均使用各自试次内的单一 MuJoCo world，避免把控制与观测分到不同物理世界。
 
@@ -349,33 +255,7 @@ env:
 
 TRON2 RGB-D 当前支持 M1–M3：M1 使用 console feedback；M2 增加原始 RGB 图像反馈；M3 使用视觉差分文本。三种模式均可通过注册的 RGB-D 工具进行三维测量。V1/V2 Prompt、代码块预算及模型请求设置使用显式参数；不依赖运行时搜索并替换 Python 源代码。
 
-```mermaid
-flowchart TB
-    subgraph Mac["Mac"]
-        A["capx.cli.tron2 · run / resume"]
-        D["capx.web.dashboard · live events / recordings"]
-        Config["Site TOML · paths / hosts"]
-        Config --> A
-        A --> D
-    end
-    subgraph Sim["4090w"]
-        B["capx.cli.tron2_episode"]
-        C["scripts/run_tron2_route2.sh"]
-        E["scripts/run_tron2_model.py"]
-        H["Shared harness.runner / harness.trial"]
-        P["TRON2 environment / controller / perception"]
-        B --> C --> E --> H
-        H <--> P
-    end
-    subgraph GPU["A800"]
-        M["Qwen · OpenAI-compatible endpoint"]
-    end
-    F["Franka / R1Pro · envs/launch.py"]
-    A -->|SSH launch| B
-    B -->|events / artifacts| D
-    H <--> M
-    F --> H
-```
+从 Mac 启动 TRON2 时，`capx.cli.tron2` 通过 SSH 调用 `capx.cli.tron2_episode`，后者运行 `scripts/run_tron2_route2.sh` 并启动 `scripts/run_tron2_model.py`。评测复用共享 Harness，请求 A800 模型服务，并将事件及实验产物回传至 Mac 看板。
 
 Franka / R1Pro 使用通用 headless 入口 [envs/launch.py](capx/envs/launch.py)；TRON2 还需启动 LimX 控制器、隔离运行环境、GPU 调度和远端事件回传，因此保留专门 CLI。两条 headless 路径最终复用单次 trial 逻辑，并不需要重复的 Agent Harness。看板可以读取共享 Harness 产物；原交互 Web UI 与记录回放看板仍是不同入口。
 
@@ -545,7 +425,7 @@ echo "sk-or-v1-your-key-here" > .openrouterkey
 uv run --no-sync --active capx/serving/openrouter_server.py --key-file .openrouterkey --port 8110
 ```
 
-> **Note:** `.openrouterkey` are git-ignored. The default server URL in configs is `http://127.0.0.1:8110/chat/completions`. 
+> **Note:** `.openrouterkey` are git-ignored. The default server URL in configs is `http://127.0.0.1:8110/chat/completions`.
 
 See [docs/configuration.md](docs/configuration.md) for all provider options (OpenRouter, vLLM, custom).
 
