@@ -31,7 +31,9 @@ fi
 echo ""
 echo "=== Running libero_object_swap task 0 (10 trials) ==="
 echo "Config: franka_libero_pick_place_vdm_reduced_skill_library.yaml"
-echo "Output: ./outputs/experiment_object_swap_improved/"
+EXPERIMENTS_ROOT=$(python3 -c 'from capx.utils.experiment_paths import experiments_root; print(experiments_root())')
+OUTPUT_DIR="$EXPERIMENTS_ROOT/experiment_object_swap_improved"
+echo "Output: $OUTPUT_DIR"
 echo ""
 
 CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
@@ -40,10 +42,10 @@ python -m capx.envs.scripts.run_libero_batch \
     --args.total-trials 10 \
     --args.num-workers 1 \
     --args.record-video False \
-    --args.output-dir ./outputs/experiment_object_swap_improved
+    --args.output-dir "$OUTPUT_DIR"
 
 echo ""
 echo "=== Results ==="
-total=$(find outputs/experiment_object_swap_improved -name "trial_*" -type d 2>/dev/null | wc -l)
-success=$(find outputs/experiment_object_swap_improved -name "*taskcompleted_1*" -type d 2>/dev/null | wc -l)
+total=$(find "$OUTPUT_DIR" -name "trial_*" -type d 2>/dev/null | wc -l)
+success=$(find "$OUTPUT_DIR" -name "*taskcompleted_1*" -type d 2>/dev/null | wc -l)
 echo "Total: $total  Success: $success  Rate: $(python3 -c "print(f'{${success}/${total}:.2f}' if ${total} > 0 else 'N/A')")"

@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 
 _VISUAL_CONFIG = "tron2_cube_lift_visual_cgn_multiturn.yaml"
-_PROFILES = {
+_CGN_PROFILES = {
     "S1": "tron2_cube_lift_privileged.yaml",
     "S2": "tron2_cube_lift_visual_cgn_only.yaml",
     "S3": "tron2_cube_lift_visual_reduced.yaml",
@@ -30,6 +30,11 @@ _PROFILES = {
     "M2": _VISUAL_CONFIG,
     "M3": _VISUAL_CONFIG,
     "M4": "tron2_cube_lift_visual_reduced_multiturn.yaml",
+}
+_RGBD_TIERS = ("M1", "M2", "M3")
+_RGBD_PROFILES = {
+    "cube-lift": "tron2_cube_lift_rgbd.yaml",
+    "cube-stack": "tron2_cube_stack_rgbd.yaml",
 }
 _VDM_TIERS = ("M3", "M4")
 _CGN_REPLAY_TIERS = ("S2", "M1", "M2", "M3")
@@ -42,11 +47,12 @@ class _RelayHandler(socketserver.BaseRequestHandler):
         # half-closed clients. Neither side interprets nor logs request data.
         try:
             with self.server.connect_upstream() as upstream:
-                upstream.settimeout(220)
-                self.request.settimeout(220)
+                timeout = self.server.io_timeout
+                upstream.settimeout(timeout)
+                self.request.settimeout(timeout)
                 peers = {self.request: upstream, upstream: self.request}
                 while peers:
-                    readable, _, _ = select.select(tuple(peers), (), (), 220)
+                    readable, _, _ = select.select(tuple(peers), (), (), timeout)
                     if not readable:
                         break
                     for source in readable:
@@ -64,8 +70,9 @@ class _RelayHandler(socketserver.BaseRequestHandler):
 class _HostModelRelay(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path: Path, port: int) -> None:
+    def __init__(self, path: Path, port: int, io_timeout: int) -> None:
         self.port = port
+        self.io_timeout = io_timeout
         super().__init__(str(path), _RelayHandler)
 
     def connect_upstream(self) -> socket.socket:
@@ -75,8 +82,9 @@ class _HostModelRelay(socketserver.ThreadingUnixStreamServer):
 class _IsolatedModelRelay(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, io_timeout: int) -> None:
         self.path = path
+        self.io_timeout = io_timeout
         super().__init__(("127.0.0.1", 0), _RelayHandler)
 
     def connect_upstream(self) -> socket.socket:
@@ -100,9 +108,9 @@ def _model_endpoint(url: str) -> tuple[int, str]:
 
 
 @contextmanager
-def _relayed_endpoint(socket_path: Path, host_url: str):
+def _relayed_endpoint(socket_path: Path, host_url: str, io_timeout: int):
     _, path = _model_endpoint(host_url)
-    with _IsolatedModelRelay(socket_path) as relay:
+    with _IsolatedModelRelay(socket_path, io_timeout) as relay:
         listener = threading.Thread(target=relay.serve_forever, daemon=True)
         listener.start()
         try:
@@ -114,7 +122,7 @@ def _relayed_endpoint(socket_path: Path, host_url: str):
 
 def _check_vision_endpoint(
     model: str, url: str, api_key: str | None, declared_vlm: bool, *, reuse_verified: bool = False,
-    image_count: int = 1,
+    image_count: int = 1, post=None,
 ) -> None:
     """Verify inline RGB and the requested attachment count before vision feedback."""
     from capx.llm import VLM_MODELS
@@ -146,8 +154,9 @@ def _check_vision_endpoint(
         ]}
         if image_count > 1:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+        request = post or requests.post
         for _ in range(2):
-            response = requests.post(url, headers=headers, timeout=200, json=payload)
+            response = request(url, headers=headers, timeout=200, json=payload)
             try:
                 response.raise_for_status()
             except requests.HTTPError as exc:
@@ -182,7 +191,7 @@ def _wait_for_controller(env, startup_dir: Path) -> None:
 def _run_recorded_trial(env, trial, seed, launch, config, multi_turn_prompt, output):
     from imageio_ffmpeg import count_frames_and_secs
 
-    from capx.envs.runner import TRIAL_TIMEOUT_SECONDS, _run_single_trial_with_timeout
+    from capx.harness.runner import _run_single_trial_with_timeout
     from capx.utils.video_utils import _write_video
 
     output.mkdir()
@@ -192,7 +201,7 @@ def _run_recorded_trial(env, trial, seed, launch, config, multi_turn_prompt, out
     try:
         summary = _run_single_trial_with_timeout(
             env, seed, launch, {**config, "output_dir": str(output), "record_turn_metrics": True},
-            multi_turn_prompt, TRIAL_TIMEOUT_SECONDS,
+            multi_turn_prompt,
         )
     except Exception as exc:
         error = str(exc)
@@ -238,16 +247,20 @@ def _run_recorded_trial(env, trial, seed, launch, config, multi_turn_prompt, out
     }
 
 
-def _evaluate(cli: argparse.Namespace, model_url: str, vdm_url: str | None = None) -> int:
-    from capx.envs import trial as trial_module
+def _evaluate(
+    cli: argparse.Namespace, model_url: str, vdm_url: str | None, resources: ExitStack,
+) -> int:
     from capx.envs.configs.instantiate import instantiate
     from capx.envs.launch import LaunchArgs
-    from capx.envs.runner import _start_api_servers, _stop_api_servers
+    from capx.harness.runner import _start_api_servers, _stop_api_servers
+    from capx.harness.settings import CameraLabels, TrialOptions
     from capx.integrations.tron2.left_motion import get_left_motion_backend
-    from capx.llm.client import is_openrouter_model
+    from capx.llm.client import ModelRequestOptions, is_openrouter_model
     from capx.utils.launch_utils import _load_config
 
-    profile = f"env_configs/tron2/{_PROFILES[cli.tier]}"
+    use_rgbd = cli.perception == "rgbd"
+    profile_name = _RGBD_PROFILES[cli.task] if use_rgbd else _CGN_PROFILES[cli.tier]
+    profile = f"env_configs/tron2/{profile_name}"
     coding_api_key = os.getenv("TRON2_MODEL_API_KEY")
     vdm_model = (cli.vdm_model or cli.model) if cli.tier in _VDM_TIERS else None
     vdm_api_key = os.getenv("TRON2_VDM_API_KEY")
@@ -261,7 +274,7 @@ def _evaluate(cli: argparse.Namespace, model_url: str, vdm_url: str | None = Non
         temperature=cli.temperature, max_tokens=cli.max_tokens,
         use_oracle_code=False, use_legacy_multi_turn_decision_prompt=True,
         use_visual_feedback=visual_feedback, use_img_differencing=vdm_model is not None,
-        use_video_differencing=False, use_wrist_camera=False,
+        use_video_differencing=False, use_wrist_camera=use_rgbd and (visual_feedback or vdm_model is not None),
         visual_differencing_model=vdm_model,
         visual_differencing_model_server_url=vdm_url or model_url,
         visual_differencing_model_api_key=vdm_api_key,
@@ -274,8 +287,48 @@ def _evaluate(cli: argparse.Namespace, model_url: str, vdm_url: str | None = Non
     privileged = env_factory["cfg"].get("privileged", False)
     if privileged != (cli.tier == "S1"):
         raise ValueError(f"The {cli.tier} config has an unexpected privileged-observation setting")
-    if cli.max_code_blocks is not None:
-        trial_module.MULTITURN_LIMIT = cli.max_code_blocks - 1
+
+    post = capture_frame = None
+    if cli.dashboard_events is not None:
+        from capx.web.dashboard_instrumentation import trace_evaluation
+
+        stream = resources.enter_context(cli.dashboard_events.open("a", encoding="utf-8", buffering=1))
+        post, capture_frame = resources.enter_context(trace_evaluation(
+            model_url, vdm_url, vdm_model, (coding_api_key, vdm_api_key), stream, stream_qwen=use_rgbd,
+        ))
+
+    cameras = console_feedback = None
+    coding_request = visual_request = ModelRequestOptions(timeout_seconds=cli.request_timeout, post=post)
+    if use_rgbd:
+        from capx.integrations.tron2.model_feedback import compact_servoj_feedback
+
+        env_factory["prompt_variant"] = cli.prompt_variant
+        cameras = CameraLabels(
+            robot="TRON2", main="chest camera", main_id="chest_d435",
+            wrist="left wrist camera", wrist_id="wrist_left",
+        )
+        console_feedback = compact_servoj_feedback
+        thinking = cli.thinking_mode == "thinking_on"
+        coding_payload = {"chat_template_kwargs": {"enable_thinking": thinking}}
+        if thinking:
+            coding_payload.update(reasoning_effort="medium", thinking_token_budget=4096)
+        coding_request = ModelRequestOptions(
+            timeout_seconds=cli.request_timeout, payload_overrides=coding_payload, log_usage=True,
+            detect_truncation=True, post=post,
+        )
+        if vdm_model == cli.model and vdm_url is None:
+            visual_request = coding_request
+        else:
+            visual_payload = {"chat_template_kwargs": {"enable_thinking": False}} if vdm_model == cli.model else None
+            visual_request = ModelRequestOptions(
+                timeout_seconds=cli.request_timeout, payload_overrides=visual_payload, log_usage=True, post=post,
+            )
+    options = TrialOptions(
+        timeout_seconds=cli.trial_timeout, max_code_blocks=cli.max_code_blocks or 11,
+        coding_request=coding_request, visual_request=visual_request, cameras=cameras,
+        console_feedback=console_feedback,
+    )
+    config["trial_options"] = options
     cli.output_dir.mkdir()
     os.environ.pop("CAPX_TRON2_CGN_RANK", None)
     os.environ.pop("CAPX_TRON2_CGN_JAW_BRANCH", None)
@@ -303,7 +356,9 @@ def _evaluate(cli: argparse.Namespace, model_url: str, vdm_url: str | None = Non
         "cube_xy_jitter_m": cli.cube_xy_jitter_m,
         "temperature": launch.temperature,
         "max_tokens": launch.max_tokens,
-        "max_code_blocks": trial_module.MULTITURN_LIMIT + 1,
+        "max_code_blocks": options.max_code_blocks,
+        "perception": cli.perception,
+        "task": cli.task,
         "candidate_file": str(cli.candidate_file) if cli.candidate_file else None,
         "verified_vision_endpoints": [],
         "vision_probe_reused": cli.reuse_verified_vision,
@@ -323,16 +378,17 @@ def _evaluate(cli: argparse.Namespace, model_url: str, vdm_url: str | None = Non
     try:
         env = instantiate(env_factory)
         env.low_level_env.cube_xy_jitter_m = cli.cube_xy_jitter_m
+        env.low_level_env.on_frame = capture_frame
         _wait_for_controller(env, cli.route2_startup_dir)
         try:
             if visual_feedback:
                 _check_vision_endpoint(launch.model, launch.server_url, coding_api_key, cli.model_is_vlm,
-                                       reuse_verified=cli.reuse_verified_vision)
+                                       reuse_verified=cli.reuse_verified_vision, post=post)
                 report["verified_vision_endpoints"].append("coding")
             if vdm_model:
                 _check_vision_endpoint(vdm_model, launch.visual_differencing_model_server_url, vdm_api_key,
                                        cli.vdm_model_is_vlm or (vdm_model == cli.model and cli.model_is_vlm),
-                                       reuse_verified=cli.reuse_verified_vision)
+                                       reuse_verified=cli.reuse_verified_vision, post=post)
                 report["verified_vision_endpoints"].append("visual_differencing")
         except Exception as exc:
             report["vision_probe_error"] = str(exc)
@@ -341,9 +397,16 @@ def _evaluate(cli: argparse.Namespace, model_url: str, vdm_url: str | None = Non
         save_report()
         for trial in range(1, cli.trials + 1):
             seed = cli.first_seed + trial - 1
-            result = _run_recorded_trial(
-                env, trial, seed, launch, config, multi_turn_prompt, cli.output_dir / f"episode_{trial:02d}",
-            )
+            output = cli.output_dir / f"episode_{trial:02d}"
+            if use_rgbd:
+                from capx.integrations.tron2.trial_telemetry import record_trial
+
+                result = record_trial(
+                    _run_recorded_trial, env, trial, seed, launch, config, multi_turn_prompt, output,
+                    task=cli.task, variant=cli.prompt_variant,
+                )
+            else:
+                result = _run_recorded_trial(env, trial, seed, launch, config, multi_turn_prompt, output)
             results.append(result)
             print(save_report(), flush=True)
     finally:
@@ -360,7 +423,14 @@ def main() -> int:
     parser.add_argument("--serve-relay", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--relay-socket", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--vdm-relay-socket", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--tier", choices=tuple(_PROFILES))
+    parser.add_argument("--tier", choices=tuple(_CGN_PROFILES))
+    parser.add_argument("--perception", choices=("cgn", "rgbd"), default="cgn")
+    parser.add_argument("--task", choices=tuple(_RGBD_PROFILES), default="cube-lift")
+    parser.add_argument("--prompt-variant", choices=("v1", "v2"), default="v1")
+    parser.add_argument("--thinking-mode", choices=("thinking_on", "thinking_off"), default="thinking_on")
+    parser.add_argument("--request-timeout", type=int, help="Model request timeout in seconds.")
+    parser.add_argument("--trial-timeout", type=int, help="Trial timeout in seconds.")
+    parser.add_argument("--dashboard-events", type=Path)
     parser.add_argument("--model", default=_CODER_MODEL, help=f"Coding model. Defaults to {_CODER_MODEL}.")
     parser.add_argument("--server-url", required=True)
     parser.add_argument("--model-is-vlm", action="store_true", help="Declare a custom served coding model as image-capable.")
@@ -379,6 +449,15 @@ def main() -> int:
     parser.add_argument("--max-code-blocks", type=int)
     parser.add_argument("--temperature", type=float, default=0)
     cli = parser.parse_args()
+    use_rgbd = cli.perception == "rgbd"
+    if any(value is not None and value <= 0 for value in (cli.request_timeout, cli.trial_timeout)):
+        parser.error("Request and trial timeouts must be positive")
+    relay_timeout = (
+        220 if not use_rgbd and cli.request_timeout is None
+        else (cli.request_timeout or 900) + 60
+    )
+    cli.request_timeout = cli.request_timeout or (900 if use_rgbd else 200)
+    cli.trial_timeout = cli.trial_timeout or (6000 if use_rgbd else 1000)
     try:
         port, _ = _model_endpoint(cli.server_url)
         if cli.vdm_server_url:
@@ -387,13 +466,17 @@ def main() -> int:
         parser.error(str(exc))
 
     if cli.serve_relay:
-        with _HostModelRelay(cli.serve_relay, port) as relay:
+        with _HostModelRelay(cli.serve_relay, port, relay_timeout) as relay:
             cli.serve_relay.chmod(0o600)
             relay.serve_forever()
         return 0
 
     if not all((cli.tier, cli.model, cli.output_dir, cli.route2_startup_dir, cli.relay_socket)):
         parser.error("Use scripts/run_tron2_route2.sh --tier S1–S4 or M1–M4")
+    if use_rgbd and (cli.tier not in _RGBD_TIERS or cli.candidate_file):
+        parser.error("The RGB-D route supports M1–M3 without a CGN candidate file")
+    if not use_rgbd and (cli.task != "cube-lift" or cli.prompt_variant != "v1"):
+        parser.error("Cube stack and prompt variants require the RGB-D route")
     if cli.model == _CODER_MODEL:
         if cli.tier == "M2":
             parser.error("M2 supplies raw RGB to the coding model. Set --model to a vision-capable coder.")
@@ -416,11 +499,11 @@ def main() -> int:
     if cli.reuse_verified_vision and cli.tier not in ("M2", *_VDM_TIERS):
         parser.error("Vision probe reuse requires a vision tier")
     with ExitStack() as stack:
-        model_url = stack.enter_context(_relayed_endpoint(cli.relay_socket, cli.server_url))
+        model_url = stack.enter_context(_relayed_endpoint(cli.relay_socket, cli.server_url, relay_timeout))
         vdm_url = None
         if cli.vdm_server_url and cli.vdm_server_url != cli.server_url:
-            vdm_url = stack.enter_context(_relayed_endpoint(cli.vdm_relay_socket, cli.vdm_server_url))
-        return _evaluate(cli, model_url, vdm_url)
+            vdm_url = stack.enter_context(_relayed_endpoint(cli.vdm_relay_socket, cli.vdm_server_url, relay_timeout))
+        return _evaluate(cli, model_url, vdm_url, stack)
 
 
 if __name__ == "__main__":

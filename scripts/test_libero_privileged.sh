@@ -10,7 +10,9 @@ SUITE="libero_object_swap"
 TASK_ID=0
 TRIALS=5
 WORKERS=1
-OUTPUT_DIR="./outputs/test_libero_privileged"
+EXPERIMENTS_ROOT=$(python3 -c 'from capx.utils.experiment_paths import experiments_root; print(experiments_root())')
+OUTPUT_DIR="$EXPERIMENTS_ROOT/test_libero_privileged"
+LOG_DIR="$EXPERIMENTS_ROOT/logs"
 CONFIG_BASE="env_configs/libero_pick_place/franka_libero_pick_place_privileged.yaml"
 
 echo "=== Quick Privileged Test: $SUITE task $TASK_ID ==="
@@ -41,8 +43,9 @@ fi
 if [ "$MISSING" = true ]; then
     echo ""
     echo "ERROR: Required servers are not running."
-    echo "Start PyRoKi:  nohup python -m capx.serving.launch_pyroki_server --port 8116 --host 127.0.0.1 --robot panda_description --target-link panda_hand > logs/pyroki.log 2>&1 &"
-    echo "Start NV LLM:  nohup python -m capx.serving.openrouter_server --key-file .openrouterkey --port 8110 > logs/nv_server.log 2>&1 &"
+    printf 'Create log directory: mkdir -p %q\n' "$LOG_DIR"
+    printf 'Start PyRoKi: nohup python -m capx.serving.launch_pyroki_server --port 8116 --host 127.0.0.1 --robot panda_description --target-link panda_hand > %q 2>&1 &\n' "$LOG_DIR/pyroki.log"
+    printf 'Start NV LLM: nohup python -m capx.serving.openrouter_server --key-file .openrouterkey --port 8110 > %q 2>&1 &\n' "$LOG_DIR/nv_server.log"
     exit 1
 fi
 
@@ -52,32 +55,35 @@ echo "=== All servers healthy. Generating test config... ==="
 mkdir -p "$OUTPUT_DIR"
 TEST_CONFIG="$OUTPUT_DIR/test_config.yaml"
 
-python3 -c "
-import yaml, copy
+python3 - "$CONFIG_BASE" "$TEST_CONFIG" "$OUTPUT_DIR/run" "$SUITE" "$TASK_ID" "$TRIALS" "$WORKERS" <<'PY_CONFIG'
+import sys
+import yaml
 
-with open('$CONFIG_BASE') as f:
+config_base, test_config, output_dir, suite, task_id, trials, workers = sys.argv[1:]
+
+with open(config_base) as f:
     config = yaml.safe_load(f)
 
 config['env']['cfg']['low_level'] = {
     '_target_': 'capx.envs.simulators.libero.FrankaLiberoEnv',
-    'suite_name': '$SUITE',
-    'task_id': $TASK_ID,
+    'suite_name': suite,
+    'task_id': int(task_id),
     'privileged': True,
     'max_steps': 4000,
     'seed': None,
     'enable_render': False,
     'viser_debug': False,
 }
-config['trials'] = $TRIALS
-config['num_workers'] = $WORKERS
+config['trials'] = int(trials)
+config['num_workers'] = int(workers)
 config['record_video'] = False
-config['output_dir'] = '$OUTPUT_DIR/run'
+config['output_dir'] = output_dir
 
-with open('$TEST_CONFIG', 'w') as f:
+with open(test_config, 'w') as f:
     yaml.dump(config, f)
 
-print(f'Config written to $TEST_CONFIG')
-"
+print(f'Config written to {test_config}')
+PY_CONFIG
 
 echo ""
 echo "=== Launching evaluation ==="

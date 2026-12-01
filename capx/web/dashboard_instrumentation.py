@@ -1,9 +1,9 @@
 """Emit observation events from the existing headless CaP-X trial."""
 
 import base64
+from contextlib import contextmanager
 import io
 import json
-import sys
 import threading
 import time
 import uuid
@@ -189,34 +189,17 @@ def _collect_qwen_stream(response, on_delta):
     return metadata | {"object": "chat.completion", "choices": [choice], "usage": usage}
 
 
-def install_dashboard_tracing(args, stream=None, *, env_class=None, include_graspnet=True, stream_qwen=False):
-    """Observe model requests, grasp planning, and existing RGB frame captures."""
+@contextmanager
+def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, *, stream_qwen=False):
+    """Supply the model transport and frame observer for one live evaluation."""
     import requests
     from PIL import Image
 
-    if env_class is None:
-        from capx.envs.simulators.robosuite_base import RobosuiteBaseEnv
-
-        env_class = RobosuiteBaseEnv
-    graspnet_plan = None
-    if include_graspnet:
-        from capx.integrations.vision.graspnet import SERVICE_URL
-
-        graspnet_plan = f"{SERVICE_URL}/plan"
-
-    endpoints = {args.server_url: ("qwen", "coding")}
-    vdm_url = args.visual_differencing_model_server_url
-    if vdm_url and vdm_url != args.server_url:
-        vdm_model = getattr(args, "visual_differencing_model", None) or "openai/codex-cli-vdm"
-        provider = "qwen" if vdm_model.lower().startswith("qwen/") else "codex"
+    endpoints = {model_url: ("qwen", "coding")}
+    if vdm_url and vdm_url != model_url:
+        provider = "qwen" if (vdm_model or "").lower().startswith("qwen/") else "codex"
         endpoints[vdm_url] = (provider, "visual_differencing")
-    secrets = {
-        key for key in (
-            getattr(args, "api_key", None),
-            getattr(args, "visual_differencing_model_api_key", None),
-        ) if key
-    }
-    event_stream = sys.stdout if stream is None else stream
+    secrets = {key for key in token_values if key}
     event_lock = threading.Lock()
 
     def emit(**event):
@@ -226,54 +209,7 @@ def install_dashboard_tracing(args, stream=None, *, env_class=None, include_gras
 
     original_post = requests.post
 
-    def trace_graspnet(url, positional, options):
-        title = "GraspNet 抓取诊断"
-        payload = options.get("json")
-        if isinstance(payload, dict):
-            options["json"] = {**payload, "include_diagnostics": True}
-        try:
-            response = original_post(url, *positional, **options)
-        except requests.exceptions.RequestException:
-            emit(type="note", model="sim", title=title, text="连接失败，未收到抓取诊断。",
-                 status="network_error")
-            raise
-
-        if response.status_code >= 400:
-            emit(type="note", model="sim", title=title, text="抓取服务请求失败。",
-                 status=str(response.status_code))
-            return response
-
-        try:
-            body = response.json()
-        except ValueError:
-            body = None
-        diagnostics = body.get("diagnostics") if isinstance(body, dict) else None
-        if not isinstance(diagnostics, dict):
-            emit(type="note", model="sim", title=title, text="抓取服务未返回诊断字段。",
-                 status="missing")
-            return response
-
-        metrics = (
-            ("掩膜像素", "mask_pixels"),
-            ("有效深度", "valid_depth_pixels"),
-            ("深度范围内", "in_range_depth_pixels"),
-            ("目标点", "segmented_points"),
-            ("返回前候选", "candidates_before_response"),
-            ("返回候选", "returned_candidates"),
-            ("重试次数", "retries"),
-        )
-        summary = " · ".join(
-            f"{label} {diagnostics[field]}" for label, field in metrics
-            if type(diagnostics.get(field)) is int
-        ) or "抓取服务已返回诊断。"
-        if diagnostics.get("discarded_at_retry_limit"):
-            summary += " · 达到重试上限后丢弃了候选"
-        emit(type="note", model="sim", title=title, text=summary, body=_redact(diagnostics, secrets))
-        return response
-
     def traced_post(url, *positional, **options):
-        if graspnet_plan is not None and url == graspnet_plan:
-            return trace_graspnet(url, positional, options)
         endpoint = endpoints.get(url)
         if endpoint is None:
             return original_post(url, *positional, **options)
@@ -358,13 +294,15 @@ def install_dashboard_tracing(args, stream=None, *, env_class=None, include_gras
     pending_frame = None
     last_frame_at = float("-inf")
     preview_enabled = True
-    original_record_frame = env_class._record_frame
+    closed = False
 
     def publish_frames():
         nonlocal pending_frame, preview_enabled
         while True:
             with frame_ready:
-                frame_ready.wait_for(lambda: pending_frame is not None)
+                frame_ready.wait_for(lambda: pending_frame is not None or closed)
+                if pending_frame is None:
+                    return
                 frame = pending_frame
                 pending_frame = None
             try:
@@ -379,17 +317,21 @@ def install_dashboard_tracing(args, stream=None, *, env_class=None, include_gras
                 emit(type="note", model="sim", text=f"Camera preview stopped ({type(error).__name__})")
                 return
 
-    def record_frame(self):
+    def capture_frame(frame):
         nonlocal pending_frame, last_frame_at
-        before = len(self._frame_buffer)
-        original_record_frame(self)
         now = time.monotonic()
-        if preview_enabled and len(self._frame_buffer) > before and now - last_frame_at >= 0.25:
+        if preview_enabled and now - last_frame_at >= 0.25:
             last_frame_at = now
             with frame_ready:
-                pending_frame = self._frame_buffer[-1]
+                pending_frame = frame
                 frame_ready.notify()
 
-    requests.post = traced_post
-    env_class._record_frame = record_frame
-    threading.Thread(target=publish_frames, name="capx-dashboard-camera", daemon=True).start()
+    preview_thread = threading.Thread(target=publish_frames, name="capx-dashboard-camera", daemon=True)
+    preview_thread.start()
+    try:
+        yield traced_post, capture_frame
+    finally:
+        with frame_ready:
+            closed = True
+            frame_ready.notify()
+        preview_thread.join()

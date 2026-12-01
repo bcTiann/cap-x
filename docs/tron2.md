@@ -1,25 +1,26 @@
 # TRON2 development and evaluation
 
-Use the TRON2 worktree for code changes. Keep LimX packages, Python environments,
-model weights, and evaluation outputs in machine-local storage. Mac is the editing
-and local MuJoCo inspection machine. Run the official Linux controller and the
-CUDA perception stack on 4090w.
+Use a regular Cap-X clone on each machine. Mac runs the launcher, dashboard
+and local MuJoCo checks. The Linux simulation host runs the official LimX
+controller and CUDA perception services. Keep vendor packages, Python
+environments, model weights and experiment data in machine-local storage.
 
 ## Code layout
 
 | Path | Responsibility |
 | --- | --- |
-| `capx/envs/simulators/tron2_cube_lift.py` | Single MuJoCo world, motor loop, gripper, cameras, and scoring |
+| `capx/harness/` | Shared policy execution, trials and evaluation artifacts |
+| `capx/envs/simulators/` and `capx/envs/tasks/tron2/` | MuJoCo models, motor loop, cameras, grasping and stacking tasks |
 | `capx/integrations/tron2/official_client.py` | Official controller's high-level WebSocket protocol |
 | `capx/integrations/tron2/motor_sim.py` | MROS transport and motor torque calculation |
 | `capx/integrations/tron2/control_cgn.py`, `grasp_feasibility.py`, `grasp_quality.py` | Strict CGN skill, path checks, and pose ranking |
 | `capx/assets/tron2/DACH_TRON2A/xml/scene_table_cube.xml` | CaP-X tabletop scene |
-| `env_configs/tron2/` | Strict CGN, CGN multi-turn, and privileged diagnostics profiles |
+| `env_configs/tron2/` | RGB-D, CGN and privileged profiles |
 | `scripts/run_tron2_route2.sh` | Full, isolated Route 2 Oracle/CGN launcher for Linux |
 | `scripts/sweep_tron2_cgn.py` | Selection and recording of each candidate trial |
 | `scripts/tron2_motor_sim.py` | Standalone model and motor-bus diagnostics |
 
-All TRON2 profiles use the `tron2_cube_lift_low_level` environment. The tabletop
+TRON2 uses a single MuJoCo world for both the lift and stack tasks. The tabletop
 scene uses elliptic contact cones and `impratio=10`. CGN candidates are ranked from
 the perception data. The selected motion is planned from the measured arm state
 when requested. Recorded evaluations write simulated contact measurements to
@@ -42,29 +43,24 @@ observer by default in loopback simulation. An explicitly configured observer
 can interrupt the stream and request a hold. MoveJ reports a missed waypoint
 using measured joint error.
 
-## Worktrees and runtime files
+## Checkouts and runtime files
 
-| Host and location | Use |
-| --- | --- |
-| Mac `~/Documents/ChatGPT/Cap-X/cap-x` | Upstream `main`, including local reproduction changes |
-| Mac `~/Documents/ChatGPT/Cap-X/tron2-sim` | TRON2 development worktree, backed by the same Git repo as `cap-x` |
-| 4090w `~/btian/cap-x` | Upstream reproduction checkout, currently owns the shared Python environment and SAM3 cache |
-| 4090w `~/btian/tron2-sim` | Matching TRON2 worktree, backed by the same Git repo as `cap-x` |
-| 4090w `~/btian/tron2_manipulation_controller` | LimX controller run pack |
-| 4090w `~/btian/tron2-route2-runtime` | SDK and isolated controller fixture |
-| 4090w `~/btian/capx-qwen` | Qwen serving environment and checkpoint |
-| 4090w `~/btian/capx-tron2-runs/` | New TRON2 run outputs, with one directory per run |
+Clone the same project on Mac and the Linux simulation host. Before starting
+a run, check out the same commit on both machines. The launcher verifies the
+commit and records it with the run.
 
-Both `tron2-sim` worktrees use `codex/tron2-single-world`. Make changes in the
-Mac TRON2 worktree and sync the branch to the persistent 4090w worktree before
-running. The Mac runner launches directly from the 4090w worktree and puts each
-run's logs, results, and recordings in its run directory. The outer Mac `Cap-X`
-folder is a workspace container. Run Git inside `tron2-sim` for TRON2 work.
+```bash
+git clone https://github.com/bcTiann/cap-x.git Cap-X
+cd Cap-X
+git remote add upstream https://github.com/capgym/cap-x.git
+```
 
-The 4090w trial currently uses the Python environment from the upstream checkout.
-The launcher places the selected TRON2 checkout first on `PYTHONPATH` so the
-upstream editable install cannot select the wrong code. For regular use, give the
-TRON2 checkout a dedicated Linux environment and point `TRON2_PYTHON` to it.
+The Mac launcher reads an explicit site configuration. Start from
+[`configs/tron2.example.toml`](../configs/tron2.example.toml) and set the
+remote checkout, Python, controller, SDK, fixture and result paths for your
+installation. Keep the personal configuration in the sibling
+`Cap-X-experiments/` directory beside the checkout. By default headless
+evaluations also write there. Use `CAPX_EXPERIMENTS` to change the default root.
 
 ## Assets and dependencies
 
@@ -90,14 +86,14 @@ without connecting to the controller or loading CUDA models.
 
 ## Run a recorded CGN evaluation on 4090w
 
-Allocate a GPU through `CUDA_VISIBLE_DEVICES` and run from the `tron2-sim`
-worktree.
+Allocate a GPU through `CUDA_VISIBLE_DEVICES` and run from the Cap-X clone.
 
 ```bash
 runtime="$HOME/btian/tron2-route2-runtime"
 vendor="$HOME/btian/tron2_manipulation_controller"
-run="$HOME/btian/capx-tron2-runs/$(date +%Y%m%d)/route2-$(date +%H%M%S)"
-cd "$HOME/btian/tron2-sim"
+run="$HOME/btian/Cap-X-experiments/$(date +%Y%m%d)/route2-$(date +%H%M%S)"
+export TRON2_PYTHON="$HOME/btian/capx-runtime/python/bin/python"
+cd "$HOME/btian/Cap-X"
 TRON2_SDK_DIR="$runtime/sdk" bash scripts/run_tron2_route2.sh \
   "$vendor" "$runtime/opt" "$run" --fresh-trials 1
 ```
@@ -143,7 +139,7 @@ per-turn execution metrics, generated code, feedback and video.
 
 ## Run paired RGB-D evaluations from the Mac
 
-The [Mac launcher guide](../codex-vdm-mac/TRON2.md) covers the RGB-D-only
+The [Mac launcher guide](tron2-runner.md) covers the RGB-D
 M1–M3 profiles, Qwen serving, the live dashboard, and how to resume a batch.
 The model sees measured TCP feedback and a neutral interruption status.
 Physical contact details are available in the raw simulator logs.

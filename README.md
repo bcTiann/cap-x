@@ -108,7 +108,9 @@ uv sync --extra curobo           # cuRobo GPU-accelerated IK & motion planning (
 
 ## Quick Start
 
-For the LimX TRON2 worktree, see the [TRON2 development and evaluation guide](docs/tron2.md).
+LimX TRON2 uses the same evaluation harness as Franka and R1Pro. See the
+[TRON2 development and evaluation guide](docs/tron2.md) for controller setup,
+RGB-D and CGN evaluations, and the dashboard.
 
 ### 1. Perception servers (auto-launched)
 

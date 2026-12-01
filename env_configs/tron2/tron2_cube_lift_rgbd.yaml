@@ -1,8 +1,8 @@
 env:
-  _target_: rgbd_tasks.Tron2CubeLiftRgbdCodeEnv
+  _target_: capx.envs.tasks.tron2.rgbd_tasks.Tron2CubeLiftRgbdCodeEnv
   cfg:
     _target_: capx.envs.tasks.base.CodeExecEnvConfig
-    low_level: tron2_cube_lift_low_level
+    low_level: tron2_cube_lift_onboard
     privileged: false
     enable_render: true
     apis:
@@ -41,7 +41,5 @@ api_servers:
 
 record_video: true
 save_multiturn_prompts: true
-use_img_differencing: true
-output_dir: ./outputs/tron2_rgbd_geometry_m3
 trials: 1
 num_workers: 1

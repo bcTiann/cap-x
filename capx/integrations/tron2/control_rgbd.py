@@ -10,7 +10,6 @@ import numpy as np
 from scipy.ndimage import binary_dilation
 from scipy.spatial.transform import Rotation
 
-from capx.integrations.base_api import register_api
 from capx.integrations.tron2.grasp_feasibility import plan_left_tcp_motion
 from capx.integrations.tron2.left_motion import Tron2LeftMotionApi, _quat_wxyz_to_rotmat
 from capx.integrations.vision.sam3 import init_sam3
@@ -365,6 +364,3 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
         self._env.set_gripper("left", 0.0)
         aperture_mm = 1000.0 * _left_pad_aperture_m(self._env)
         print(f"[TRON2 RGB-D] LEFT_GRIPPER_APERTURE measured_aperture_mm={aperture_mm:.1f}")
-
-
-register_api("Tron2RgbdNoCgnHighApi", Tron2RgbdNoCgnHighApi)

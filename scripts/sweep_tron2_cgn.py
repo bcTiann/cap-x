@@ -32,7 +32,7 @@ def _run_rank(env, launch_args, config: dict, rank: int, output_dir: Path,
               trial_name: str, candidate_file: Path) -> dict:
     from imageio_ffmpeg import count_frames_and_secs
 
-    from capx.envs.runner import TRIAL_TIMEOUT_SECONDS, _run_single_trial_with_timeout
+    from capx.harness.runner import TRIAL_TIMEOUT_SECONDS, _run_single_trial_with_timeout
     from capx.envs.tasks.base import Tee
     from capx.utils.video_utils import _write_video
 
@@ -138,7 +138,7 @@ def main() -> int:
 
     from capx.envs.configs.instantiate import instantiate
     from capx.envs.launch import LaunchArgs
-    from capx.envs.runner import _start_api_servers, _stop_api_servers
+    from capx.harness.runner import _start_api_servers, _stop_api_servers
     from capx.utils.launch_utils import _load_config
 
     output_dir = cli.output_dir.resolve()

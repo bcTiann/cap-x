@@ -1,6 +1,6 @@
 """TRON2 tabletop tasks using measured RGB-D geometry and explicit TCP moves."""
 
-from capx.envs.tasks.base import CodeExecutionEnvBase
+from capx.envs.tasks.base import CodeExecEnvConfig, CodeExecutionEnvBase
 
 
 _OBSERVATION = """Coordinates are in meters in base_Link. +X is forward, +Y is left, +Z is up.
@@ -43,7 +43,24 @@ the call that runs your plan if you define a function. Import numpy if needed.
 """
 
 
+_V2_SPECIFICATION = """
+TRON2 specifications and coordinate contracts:
+- The controller's left wrist pitch and roll limits are both [-0.7505, +0.7505] radians (about ±43 degrees). The local planner reserves 0.006 radians inside each limit.
+- `get_left_ee_pose()` and `goto_pose_left()` use the same fixed tool origin (TCP). XYZ is in meters in `base_Link`. The WXYZ quaternion represents the rotation `R` from the tool frame into `base_Link`.
+- In `base_Link`, the finger direction is `R @ [0, 0, -1]` and the signed jaw axis is `R @ [0, 1, 0]`. Reversing `jaw_direction` rotates the tool by 180 degrees about the unchanged finger direction.
+- `make_grasp_pose()` uses a fixed pad midpoint calibrated at a 50 mm jaw opening. Its offset from the TCP is approximately `[0.00214, 0, -0.01509]` m in the tool frame. In `base_Link`, the nominal pad midpoint is `tcp_xyz + R @ offset`. The conversion to `tcp_xyz` already accounts for this offset. The physical pad midpoint moves as the jaws open.
+- The simulated gripper's farthest jaw collision point along TCP-local `-Z` is 49.5 mm from the TCP at full opening and 53.7 mm at a 50 mm jaw gap.
+"""
+
+
 class _Tron2RgbdCodeEnv(CodeExecutionEnvBase):
+    def __init__(self, cfg: CodeExecEnvConfig, *, prompt_variant: str = "v1") -> None:
+        if prompt_variant not in {"v1", "v2"}:
+            raise ValueError(f"Unknown TRON2 prompt variant {prompt_variant!r}")
+        if prompt_variant == "v2":
+            self.prompt = self.prompt + _V2_SPECIFICATION
+        super().__init__(cfg)
+
     def _get_complete_prompt(self) -> str:
         prompt = super()._get_complete_prompt()
         modalities = getattr(self.low_level_env, "policy_camera_modalities", None) or {}
@@ -86,23 +103,3 @@ Use observed cube motion to confirm that the cube moved with the arm.
 
 """ + _MOTION
     )
-
-    multi_turn_prompt = """Task: place the red cube on top of the green cube with the left arm and open the gripper.
-The following Python has already run in this episode:
-```python
-{executed_code}
-```
-Console stdout:
-```
-{console_stdout}
-```
-Console stderr:
-```
-{console_stderr}
-```
-Use the observed cube and gripper state and the measured TCP to decide what
-still needs to happen. A rejected or missed motion returns False and a safety
-stop interrupts the code block. Verify the cube's position after release
-before finishing. If more action or a check is needed, reply REGENERATE
-followed by a fenced Python code block. Reply FINISH if the task is done.
-"""

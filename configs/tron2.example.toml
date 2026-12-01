@@ -1,0 +1,17 @@
+# Copy this file outside the repository and adjust the paths for your machines.
+# All sim_* paths name locations on the simulation host.
+sim_host = "4090w"
+sim_repo = "/path/to/Cap-X"
+sim_python = "/path/to/Cap-X/.venv/bin/python"
+sim_controller = "/path/to/limx-controller"
+sim_sdk = "/path/to/limx-sdk"
+sim_fixture = "/path/to/isolated-opt-fixture"
+sim_runtime = "/path/to/shared-runtime-locks"
+sim_runs = "/path/to/Cap-X-experiments/tron2_remote_runs"
+
+a800_host = "A800"
+a800_base = "/path/to/inference-workspace"
+
+# Optional absolute path on the Mac. Defaults to
+# Cap-X-experiments/tron2_dashboard_runs next to the checkout.
+# runs_dir = "/path/to/Cap-X-experiments/tron2_dashboard_runs"

@@ -207,3 +207,16 @@ register_config(
         privileged=False,
     ),
 )
+
+from .tron2.rgbd_tasks import Tron2CubeLiftRgbdCodeEnv, Tron2CubeStackRgbdCodeEnv
+
+register_exec_env("tron2_cube_lift_rgbd_code_env", Tron2CubeLiftRgbdCodeEnv)
+register_config(
+    "tron2_cube_lift_rgbd_code_env",
+    CodeExecEnvConfig(low_level="tron2_cube_lift_onboard", apis=["Tron2RgbdNoCgnHighApi"]),
+)
+register_exec_env("tron2_cube_stack_rgbd_code_env", Tron2CubeStackRgbdCodeEnv)
+register_config(
+    "tron2_cube_stack_rgbd_code_env",
+    CodeExecEnvConfig(low_level="tron2_cube_stack_onboard", apis=["Tron2RgbdNoCgnHighApi"]),
+)

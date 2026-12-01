@@ -17,6 +17,8 @@ TRON2_SDK_DIR (directory containing limxsdk if it is outside the venv).
 SWEEP_ARGS can include --fresh-trials 1, --ranks 0 1, --jaw-branch 0, or
 --candidate-file FILE.
 TIER is S1–S4 (single-turn) or M1–M4 (multi-turn).
+The default model route uses CGN. Use --perception rgbd with M1–M3 and
+--task cube-lift or --task cube-stack for the onboard camera route.
 MODEL_ARGS include --server-url http://127.0.0.1:18089/v1/chat/completions,
 --trials 1, --first-seed 1, --cube-xy-jitter-m 0.0, --max-tokens 1024, and
 --max-code-blocks 4. S2 and M1–M3 can also use --candidate-file for batch replay.
@@ -70,9 +72,11 @@ sweep_args=()
 tier=
 model_url=http://127.0.0.1:18089/v1/chat/completions
 vdm_url=
+perception=cgn
+request_timeout=
 while (( $# )); do
     case "$1" in
-        --tier|--server-url|--vdm-server-url)
+        --tier|--server-url|--vdm-server-url|--perception|--request-timeout)
             if (( $# < 2 )); then
                 printf 'A value is required after %s.\n' "$1" >&2
                 exit 2
@@ -81,15 +85,21 @@ while (( $# )); do
                 --tier) tier=$2 ;;
                 --server-url) model_url=$2 ;;
                 --vdm-server-url) vdm_url=$2 ;;
+                --perception) perception=$2 ;;
+                --request-timeout) request_timeout=$2 ;;
             esac
             shift 2
             ;;
-        --candidate-file)
+        --candidate-file|--dashboard-events)
             if (( $# < 2 )); then
-                printf 'A path is required after --candidate-file.\n' >&2
+                printf 'A path is required after %s.\n' "$1" >&2
                 exit 2
             fi
-            sweep_args+=("$1" "$(realpath -e -- "$2")")
+            if [[ $1 == --candidate-file ]]; then
+                sweep_args+=("$1" "$(realpath -e -- "$2")")
+            else
+                sweep_args+=("$1" "$(realpath -m -- "$2")")
+            fi
             shift 2
             ;;
         *)
@@ -113,6 +123,11 @@ if [[ -n $tier ]]; then
         printf 'An image differencing endpoint is available for M3 and M4.\n' >&2
         exit 2
     fi
+    model_mode_args=(--perception "$perception")
+    if [[ -n $request_timeout ]]; then
+        model_mode_args+=(--request-timeout "$request_timeout")
+    fi
+    sweep_args=("${model_mode_args[@]}" "${sweep_args[@]}")
     relay_dir=$(mktemp -d /tmp/capx-tron2-relay.XXXXXX)
     relay_socket=$relay_dir/model.sock
     cleanup_relay() {
@@ -129,7 +144,7 @@ if [[ -n $tier ]]; then
     trap 'exit 143' TERM
     start_relay() {
         local relay_path=$1 server_url=$2 pid
-        "$python" "$repo/scripts/run_tron2_model.py" --serve-relay "$relay_path" --server-url "$server_url" &
+        "$python" "$repo/scripts/run_tron2_model.py" --serve-relay "$relay_path" --server-url "$server_url" "${model_mode_args[@]}" &
         pid=$!
         relay_pids+=("$pid")
         for _ in {1..50}; do
@@ -183,9 +198,9 @@ export IS_SIM=1 MROS_LOCALHOST_ONLY=1 MROS_SIM_TIME=0
 export MUJOCO_GL=egl HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1
 export PYTHONPATH="$repo${sdk:+:$sdk}"
 vendor_env=()
-legacy_runtime="$vendor/.runtime/root"
-if [[ -d $legacy_runtime/usr/lib/x86_64-linux-gnu ]]; then
-    vendor_env+=("LD_LIBRARY_PATH=$legacy_runtime/usr/lib/x86_64-linux-gnu:$legacy_runtime/lib/x86_64-linux-gnu"
+vendor_runtime="$vendor/.runtime/root"
+if [[ -d $vendor_runtime/usr/lib/x86_64-linux-gnu ]]; then
+    vendor_env+=("LD_LIBRARY_PATH=$vendor_runtime/usr/lib/x86_64-linux-gnu:$vendor_runtime/lib/x86_64-linux-gnu"
                  "TRON2_KEEP_EXTERNAL_LD_LIBRARY_PATH=1")
 fi
 

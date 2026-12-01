@@ -146,3 +146,9 @@ try:
     register_api("Tron2ControlReducedExamplelessApi", Tron2ControlReducedExamplelessApi)
 except ImportError as exc:
     print(f"TRON2 reduced APIs not available, skipping: {exc}")
+
+try:
+    from .tron2.control_rgbd import Tron2RgbdNoCgnHighApi
+    register_api("Tron2RgbdNoCgnHighApi", Tron2RgbdNoCgnHighApi)
+except ImportError as exc:
+    print(f"TRON2 RGB-D API not available, skipping: {exc}")

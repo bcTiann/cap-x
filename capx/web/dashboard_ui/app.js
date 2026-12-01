@@ -8,7 +8,7 @@ const cameraImage = el("camera-image");
 const combinedButton = el("combined");
 const latestButton = el("latest");
 const runScopes = Array.from(document.querySelectorAll("[data-run-group]"));
-const models = { qwen: "Qwen", codex: "Codex", sim: "仿真" };
+const models = { qwen: "Qwen", codex: "Codex", model: "模型", sim: "仿真" };
 const statuses = { missing: "未保存", reconstructed: "已还原", partial: "部分记录", network_error: "连接失败", stream_error: "输出中断" };
 const roles = { system: "系统", user: "输入", assistant: "模型", developer: "开发者", tool: "工具" };
 const filters = Array.from(document.querySelectorAll("[data-filter]"));
@@ -402,7 +402,7 @@ function renderEvent(event, runId, model, label, round, messages = []) {
   const kind = request ? "request" : reply ? "reply" : "note";
   const card = node("article", `event ${model} event-${kind}`);
   card.dataset.model = model;
-  const avatar = node("span", "event-avatar", { qwen: "Q", codex: "C", sim: "仿" }[model]);
+  const avatar = node("span", "event-avatar", { qwen: "Q", codex: "C", model: "模", sim: "仿" }[model]);
   avatar.setAttribute("aria-hidden", "true");
   const body = node("div", "event-body");
   const heading = node("div", "event-head");
@@ -544,7 +544,7 @@ function appendEvent(event, runId) {
   const messages = request ? requestMessages(event.body) : [];
   const purpose = request ? requestPurpose(event, model, messages) : matching?.purpose;
   const annotated = Number.isInteger(event.turn) && event.turn >= 0;
-  const startsRound = request && model === "qwen" && purpose === "编写代码";
+  const startsRound = request && purpose === "编写代码";
   if (annotated) currentRound = event.turn + 1;
   else if (startsRound) currentRound += 1;
   const round = matching?.round ?? currentRound;

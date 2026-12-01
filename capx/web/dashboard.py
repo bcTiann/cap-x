@@ -1,34 +1,21 @@
-"""Serve local CaP-X run records and ingest the legacy SSH launcher stream."""
+"""Serve dashboard records from the configured CaP-X experiment directory."""
 
 import argparse
-import base64
 from dataclasses import dataclass
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
-import os
 from pathlib import Path
 import re
-import sys
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from dashboard_history import historical_run, local_asset, read_json, tron2_history
-from tron2_paths import TRON2_REPO
+from capx.utils.experiment_paths import experiments_root
+from capx.web.dashboard_history import artifact_history, local_asset, read_json, recorded_trials, tron2_history
 
 
 HERE = Path(__file__).resolve().parent
-TRON2_OUTPUTS = TRON2_REPO / "outputs"
-TRON2_RUNS = TRON2_OUTPUTS / "tron2_dashboard_runs"
-LEGACY_OUTPUTS = TRON2_REPO.parent / "outputs"
-if not (LEGACY_OUTPUTS / "m3_dashboard_runs").is_dir():
-    LEGACY_OUTPUTS = TRON2_OUTPUTS
-if legacy_root := os.environ.get("CAPX_LEGACY_OUTPUTS"):
-    LEGACY_OUTPUTS = Path(legacy_root).expanduser().resolve()
-LEGACY_RUNS = LEGACY_OUTPUTS / "m3_dashboard_runs"
-PREFIX = "CAPX_EVENT\t"
-RUN_ID = re.compile(r"m3_stack_codex_mac_\d{8}_\d{6}(?:_review)?")
 COMPONENT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
-ARCHIVE_ID = re.compile(r"capx-27b-mm-paired-\d{8}")
 TRON2_STATES = {"pending", "running", "complete", "interrupted", "error"}
 
 
@@ -58,10 +45,46 @@ class Tron2Episode:
     def metadata(self):
         return {"id": self.selection, "name": self.name, "mode": self.mode, "state": self.state}
 
+    def history(self, *, include_events):
+        return tron2_history(self.attempt, include_events=include_events)
 
-def manifest_episodes(run_id):
-    root = (TRON2_RUNS / run_id).resolve()
-    if root.parent != TRON2_RUNS.resolve():
+
+@dataclass(frozen=True)
+class RecordedEpisode:
+    attempt: Path
+    index: int
+    trial: dict
+    task: str | None
+    model: str | None
+
+    @property
+    def selection(self):
+        return f"capx:recorded:trial-{self.index}"
+
+    @property
+    def name(self):
+        return f"{self.attempt.name} · trial {self.trial.get('seed', self.index)}"
+
+    @property
+    def state(self):
+        return "error" if self.trial.get("error") else "complete"
+
+    @property
+    def cursor_key(self):
+        return self.trial.get("trial_artifacts") or self.selection
+
+    def metadata(self):
+        return {"id": self.selection, "name": self.name, "mode": "replay", "state": self.state}
+
+    def history(self, *, include_events):
+        return artifact_history(
+            self.attempt, self.attempt, self.trial, include_events=include_events, task=self.task, model=self.model,
+        )
+
+
+def manifest_episodes(runs_dir, run_id):
+    root = (runs_dir / run_id).resolve()
+    if root.parent != runs_dir:
         return
     manifest = read_json(root / "manifest.json", {})
     if not isinstance(manifest, dict) or manifest.get("run_id") != run_id:
@@ -96,120 +119,45 @@ def manifest_episodes(run_id):
                            state, attempt, cursor_key, task=task if isinstance(task, str) else None)
 
 
-def archive_episodes(run_id):
-    root = (TRON2_OUTPUTS / run_id).resolve()
-    if root.parent != TRON2_OUTPUTS.resolve():
-        return
-    report = read_json(root / "episodes.json", [])
-    if not isinstance(report, list):
-        return
-    for row in report:
-        if not isinstance(row, dict):
-            continue
-        phase, variant, tier, seed = (row.get(key) for key in ("phase", "variant", "tier", "seed"))
-        if phase not in {"smoke", "paired"} or variant not in {"v1", "v2"} or tier not in {"M1", "M2", "M3"}:
-            continue
-        if type(seed) is not int or seed < 0:
-            continue
-        attempt = (root / phase / variant / tier / f"seed-{seed}").resolve()
-        if not attempt.is_relative_to(root) or not (attempt / "evaluation/results.json").is_file():
-            continue
-        episode_id = f"{phase}-{variant}-{tier}-seed-{seed:03d}"
-        state = "complete" if not row.get("error") else "error"
-        yield Tron2Episode(run_id, episode_id, tier, seed, variant, state, attempt, "archive", "replay")
-
-
-def tron2_episode(selection):
+def tron2_episode(runs_dir, selection):
     prefix, *parts = selection.split(":")
     if prefix != "tron2" or len(parts) != 2 or not all(COMPONENT.fullmatch(part) for part in parts):
         raise ValueError("Invalid TRON2 selection")
     run_id, episode_id = parts
-    matches = manifest_episodes(run_id)
-    episode = next((entry for entry in matches if entry.episode_id == episode_id), None)
-    if episode is None and ARCHIVE_ID.fullmatch(run_id):
-        episode = next((entry for entry in archive_episodes(run_id) if entry.episode_id == episode_id), None)
-    if episode is None:
+    for episode in manifest_episodes(runs_dir, run_id):
+        if episode.episode_id == episode_id:
+            return episode
+    raise FileNotFoundError(selection)
+
+
+def dashboard_episode(runs_dir, evaluation_dir, selection):
+    if selection.startswith("capx:"):
+        if evaluation_dir is not None:
+            for index, trial, task, model in recorded_trials(evaluation_dir):
+                episode = RecordedEpisode(evaluation_dir, index, trial, task, model)
+                if selection == episode.selection:
+                    return episode
         raise FileNotFoundError(selection)
-    return episode
+    return tron2_episode(runs_dir, selection)
 
 
-def write_atomic(path, data):
-    temp = path.with_name(f".{path.name}.tmp")
-    temp.write_bytes(data)
-    temp.replace(path)
+def run_entries(runs_dir, evaluation_dir=None):
+    rows = []
+    if runs_dir.is_dir():
+        rows = sorted(
+            (episode.metadata()
+             for root in runs_dir.iterdir()
+             if COMPONENT.fullmatch(root.name)
+             for episode in manifest_episodes(runs_dir, root.name)),
+            key=lambda entry: entry["id"],
+            reverse=True,
+        )
+    if evaluation_dir is not None:
+        rows.extend(RecordedEpisode(evaluation_dir, *trial).metadata() for trial in recorded_trials(evaluation_dir))
+    return rows
 
 
-def write_json(path, data):
-    write_atomic(path, json.dumps(data, ensure_ascii=False).encode())
-
-
-def directory(run_id):
-    if not RUN_ID.fullmatch(run_id):
-        raise ValueError("Invalid run ID")
-    root = LEGACY_OUTPUTS if run_id.endswith("_review") else LEGACY_RUNS
-    return root / run_id
-
-
-def record(run_id):
-    root = directory(run_id)
-    root.mkdir(mode=0o700, parents=True)
-    (root / "events").mkdir()
-    write_json(root / "state.json", {"state": "running"})
-    index = 0
-    for line in sys.stdin:
-        if not line.startswith(PREFIX):
-            print(line, end="", flush=True)
-            continue
-        try:
-            event = json.loads(line[len(PREFIX):])
-            if event["type"] == "frame":
-                image = base64.b64decode(event["jpeg"], validate=True)
-                if image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9"):
-                    write_atomic(root / "latest.jpg", image)
-                continue
-            write_json(root / "events" / f"{index:08d}.json", event)
-            index += 1
-        except (KeyError, TypeError, ValueError):
-            print("Could not decode a dashboard event.", file=sys.stderr, flush=True)
-    write_json(root / "state.json", {"state": "finalizing"})
-
-
-def finish(run_id, exit_code):
-    root = directory(run_id)
-    if not (root / "state.json").is_file():
-        return
-    state = "complete" if exit_code == 0 else "failed"
-    write_json(root / "state.json", {"state": state, "exit_code": exit_code})
-
-
-def state_for(root):
-    state_path = root / "state.json"
-    if state_path.is_file():
-        return json.loads(state_path.read_bytes())["state"]
-    return "complete"
-
-
-def run_entries():
-    entries = []
-    for root in (*LEGACY_OUTPUTS.glob("m3_stack_codex_mac_*_review"), *LEGACY_RUNS.glob("m3_stack_codex_mac_*")):
-        if root.is_dir() and RUN_ID.fullmatch(root.name):
-            replay = root.name.endswith("_review")
-            entries.append({
-                "id": root.name,
-                "name": root.name.removesuffix("_review"),
-                "mode": "replay" if replay else "live",
-                "state": state_for(root),
-            })
-    for root in TRON2_RUNS.glob("*"):
-        if COMPONENT.fullmatch(root.name):
-            entries.extend(episode.metadata() for episode in manifest_episodes(root.name))
-    for root in TRON2_OUTPUTS.glob("capx-27b-mm-paired-*"):
-        if ARCHIVE_ID.fullmatch(root.name):
-            entries.extend(episode.metadata() for episode in archive_episodes(root.name))
-    return sorted(entries, key=lambda entry: entry["id"], reverse=True)
-
-
-def tron2_snapshot(episode, after, cursor):
+def run_snapshot(episode, after, cursor):
     attempt = episode.attempt
     event_paths = (
         sorted(path for path in (attempt / "events").glob("*.json")
@@ -217,7 +165,7 @@ def tron2_snapshot(episode, after, cursor):
         if attempt is not None else []
     )
     history = (
-        tron2_history(attempt, include_events=not event_paths)
+        episode.history(include_events=not event_paths)
         if attempt is not None else {"events": [], "summary": "", "metrics": {}, "video": None, "log": None}
     )
     total = len(event_paths) if event_paths else len(history["events"])
@@ -236,45 +184,21 @@ def tron2_snapshot(episode, after, cursor):
     }
 
 
-def run_snapshot(run_id, after, cursor=None):
-    if run_id.startswith("tron2:"):
-        return tron2_snapshot(tron2_episode(run_id), after, cursor)
-    root = directory(run_id)
-    if not root.is_dir():
-        raise FileNotFoundError(run_id)
-    if run_id.endswith("_review"):
-        snapshot = historical_run(root)
-        events = snapshot["events"]
-        return snapshot | {
-            "events": events[after:], "next": len(events), "state": "complete",
-            "frame_revision": None,
-        }
-    state = state_for(root)
-    events = sorted((root / "events").glob("*.json"))
-    summary = root / "summaries.txt"
-    frame = root / "latest.jpg"
-    videos = sorted(root.glob("trial_*/video_combined.mp4"))
-    return {
-        "name": run_id,
-        "summary": summary.read_text() if summary.is_file() else "",
-        "events": [json.loads(path.read_bytes()) for path in events[after:]],
-        "video": videos[0].relative_to(root).as_posix() if videos else None,
-        "frame_revision": frame.stat().st_mtime_ns // 1000 if frame.is_file() else None,
-        "next": len(events),
-        "state": state,
-    }
-
-
-def media_root(run_id):
-    if not run_id.startswith("tron2:"):
-        return directory(run_id)
-    episode = tron2_episode(run_id)
-    if episode.attempt is None:
-        raise FileNotFoundError(run_id)
-    return episode.attempt
-
-
 class DashboardHandler(BaseHTTPRequestHandler):
+    def __init__(self, *args, runs_dir, evaluation_dir=None, **kwargs):
+        self.runs_dir = runs_dir
+        self.evaluation_dir = evaluation_dir
+        super().__init__(*args, **kwargs)
+
+    def episode(self, run_id):
+        return dashboard_episode(self.runs_dir, self.evaluation_dir, run_id)
+
+    def media_root(self, run_id):
+        episode = self.episode(run_id)
+        if episode.attempt is None:
+            raise FileNotFoundError(run_id)
+        return episode.attempt.resolve()
+
     def do_GET(self):
         self.handle_get(include_body=True)
 
@@ -291,21 +215,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
         parts = unquote(url.path).strip("/").split("/")
         try:
             if parts == ["api", "runs"]:
-                self.send_json(run_entries(), include_body)
+                self.send_json(run_entries(self.runs_dir, self.evaluation_dir), include_body)
             elif parts[:2] == ["api", "run"] and len(parts) == 3:
                 query = parse_qs(url.query, keep_blank_values=True)
                 after = max(0, int(query.get("after", ["0"])[0]))
-                self.send_json(run_snapshot(parts[2], after, query.get("cursor", [None])[0]), include_body)
+                episode = self.episode(parts[2])
+                self.send_json(run_snapshot(episode, after, query.get("cursor", [None])[0]), include_body)
             elif parts[:2] == ["api", "run"] and parts[3:] == ["frame.jpg"]:
-                root = media_root(parts[2]).resolve()
+                root = self.media_root(parts[2])
                 frame = (root / "latest.jpg").resolve()
                 if not frame.is_relative_to(root):
                     raise FileNotFoundError(frame)
                 self.send_file(frame, include_body)
             elif parts[0] == "media" and len(parts) >= 3:
-                root = media_root(parts[1]).resolve()
+                root = self.media_root(parts[1])
                 asset = root.joinpath(*parts[2:]).resolve()
-                allowed_log = parts[1].startswith("tron2:") and asset == root / "tabletop.log"
+                allowed_log = asset == root / "tabletop.log"
                 if not asset.is_file() or not asset.is_relative_to(root) or (
                     asset.suffix not in {".mp4", ".png", ".jpg", ".json", ".txt", ".sh"} and not allowed_log
                 ):
@@ -378,27 +303,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("serve").add_argument("--port", type=int, default=8120)
-    for action in ("record", "finish", "run-dir"):
-        command = actions.add_parser(action)
-        command.add_argument("run_id")
-        if action == "finish":
-            command.add_argument("exit_code", type=int)
+    parser.add_argument("--port", type=int, default=8120)
+    parser.add_argument("--runs-dir", type=Path, default=experiments_root() / "tron2_dashboard_runs")
+    parser.add_argument("--evaluation-dir", type=Path, help="Recorded Franka or Route 2 evaluation to open.")
     args = parser.parse_args()
-    if args.action == "serve":
-        with ThreadingHTTPServer(("127.0.0.1", args.port), DashboardHandler) as server:
-            print(f"CaP-X dashboard at http://127.0.0.1:{server.server_port}", flush=True)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
-    elif args.action == "record":
-        record(args.run_id)
-    elif args.action == "finish":
-        finish(args.run_id, args.exit_code)
-    else:
-        print(directory(args.run_id))
+    evaluation_dir = args.evaluation_dir.expanduser().resolve() if args.evaluation_dir is not None else None
+    if evaluation_dir is not None and not evaluation_dir.is_dir():
+        parser.error(f"Evaluation directory does not exist: {evaluation_dir}")
+    handler = partial(DashboardHandler, runs_dir=args.runs_dir.expanduser().resolve(), evaluation_dir=evaluation_dir)
+    with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
+        print(f"CaP-X dashboard at http://127.0.0.1:{server.server_port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":

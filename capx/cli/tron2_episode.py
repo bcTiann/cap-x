@@ -133,7 +133,6 @@ def run(args):
         vdm_token = read_vdm_token() if needs_vdm_token else None
         gpu = leases.enter_context(reserve_gpu(args.gpu, args.runtime, wait_for_gpu=args.wait_for_gpu))
         status["gpu"] = gpu
-        runner = Path(__file__).resolve().parent
         event_path = attempt / "dashboard-events.log"
         event_path.touch()
         output = attempt / "data"
@@ -145,11 +144,7 @@ def run(args):
         if vdm_token is not None:
             env["TRON2_VDM_API_KEY"] = vdm_token
         env.update(
-            TRON2_DASHBOARD_EVENTS=str(event_path),
-            TRON2_PYTHON=str(runner / "run_python"), TRON2_SDK_DIR=str(args.runtime / "sdk"),
-            CAPX_PROMPT_VARIANT=args.variant, CAPX_THINKING_CODE_MODEL=args.model, CAPX_THINKING_MODE="thinking_on",
-            CAPX_TRON2_TASK=args.task,
-            CAPX_THINKING_REQUEST_TIMEOUT_S="540", CAPX_THINKING_TRIAL_TIMEOUT_S="3600",
+            TRON2_PYTHON=str(args.python), TRON2_SDK_DIR=str(args.sdk),
             CAPX_TRON2_LEFT_MOTION="servoj", HF_HUB_OFFLINE="1", IMAGEIO_FFMPEG_NO_PREVENT_SIGINT="1",
             CUDA_VISIBLE_DEVICES=gpu, MUJOCO_EGL_DEVICE_ID=gpu,
             OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2", MKL_NUM_THREADS="2",
@@ -157,7 +152,10 @@ def run(args):
         )
         url = "http://127.0.0.1:{}/v1/chat/completions"
         command = [
-            "bash", "scripts/run_tron2_route2.sh", str(args.vendor), str(args.runtime / "opt"), str(output),
+            "bash", "scripts/run_tron2_route2.sh", str(args.vendor), str(args.fixture), str(output),
+            "--perception", "rgbd", "--task", args.task, "--prompt-variant", args.variant,
+            "--thinking-mode", "thinking_on", "--request-timeout", "540", "--trial-timeout", "3600",
+            "--dashboard-events", str(event_path),
             "--tier", args.tier, "--model", args.model, "--server-url", url.format(args.model_port),
             "--first-seed", str(args.seed), "--trials", "1", "--max-code-blocks", str(args.blocks),
             "--max-tokens", "8192", "--temperature", "0", "--cube-xy-jitter-m", str(args.jitter),
@@ -206,7 +204,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("attempt", "repo", "vendor", "runtime"):
+    for name in ("attempt", "repo", "vendor", "runtime", "python", "sdk", "fixture"):
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ("variant", "tier", "model", "gpu"):
         parser.add_argument("--" + name, required=True)

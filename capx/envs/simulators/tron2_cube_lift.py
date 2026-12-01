@@ -8,18 +8,19 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mujoco
 import numpy as np
 
 from capx.envs.base import BaseEnv
-from capx.integrations.tron2.cameras import load_camera_rig
+from capx.integrations.tron2.cameras import DEFAULT_RIG_PATH, load_camera_rig
 from capx.integrations.tron2.collision_observer import OfficialCollisionObserver
 from capx.integrations.tron2.motor_sim import MotorTransport, Tron2MotorSim
 from capx.integrations.tron2.official_client import (
@@ -30,6 +31,9 @@ from capx.integrations.tron2.official_client import (
     Tron2MotionRejection,
     Tron2OfficialClient,
 )
+
+if TYPE_CHECKING:
+    from capx.integrations.tron2.trial_telemetry import Tron2TrialTelemetry
 
 _LOG = logging.getLogger(__name__)
 _DEFAULT_XML = (
@@ -44,6 +48,11 @@ GRIPPER_OPEN_RAD = 0.72
 GRIPPER_CLOSE_RAD = 0.0
 
 _SERVOJ_HOLD_DWELL_S = 0.100
+
+
+def with_onboard_cameras(env_type, **kwargs):
+    rig = os.getenv("CAPX_TRON2_CAMERA_RIG", str(DEFAULT_RIG_PATH))
+    return env_type(camera_rig_path=rig, **kwargs)
 
 
 class _ServoJOfficialContact:
@@ -322,11 +331,13 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         self._cube_init_world = np.array([0.52, 0.15, 0.875], dtype=np.float64)
         self._step_count = 0
         self._record_ticks = 0
+        self._trial_telemetry: Tron2TrialTelemetry | None = None
 
         # Offscreen renderer (created lazily when needed)
         self._renderer: mujoco.Renderer | None = None
         self._record_frames = False
         self._frame_buffer: list[np.ndarray] = []
+        self.on_frame: Callable[[np.ndarray], None] | None = None
         self._record_stride = 2  # approximately 20 frames per second during motion
 
         self._joint_qpos = np.array([self.model.joint(name).qposadr[0] for name in PROTOCOL_JOINT_NAMES])
@@ -386,6 +397,8 @@ class Tron2CubeLiftLowLevel(BaseEnv):
                         target_q = self._apply_gripper_control(self._motor_data)
                         mujoco.mj_step(self.model, self._motor_data)
                         self._physics_step_hook(self._motor_data)
+                        if self._trial_telemetry is not None:
+                            self._trial_telemetry.sample(self._motor_data)
                         trace = self._gripper_trace
                         if trace is not None and trace.enabled:
                             trace.sample_if_due(self._motor_data, target_q)
@@ -703,6 +716,9 @@ class Tron2CubeLiftLowLevel(BaseEnv):
 
     def set_gripper(self, side: str, open_fraction: float, duration_sec: float = 1.0) -> None:
         """Smoothly open (1.0) or close (0.0) the specified gripper ('left' or 'right')."""
+        if side == "left" and open_fraction < 0.5 and self._trial_telemetry is not None:
+            with self._physics_lock:
+                self._trial_telemetry.gripper_closed(self._motor_data)
         frac = float(np.clip(open_fraction, 0.0, 1.0))
         target = GRIPPER_CLOSE_RAD + frac * (GRIPPER_OPEN_RAD - GRIPPER_CLOSE_RAD)
         start = self._grip_l if side == "left" else self._grip_r
@@ -805,7 +821,11 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         else:
             self._wait_and_record(head_home_sec + 0.5)
         self._cube_init_world = self._observation_data().xpos[self._cube_id].copy()
-        return self.get_observation(), {}
+        obs = self.get_observation()
+        if self._trial_telemetry is not None:
+            with self._physics_lock:
+                self._trial_telemetry.first_xyz = self._cube_init_world.tolist()
+        return obs, {}
 
     def step(self, action: Any) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         self._step_count += 1
@@ -917,7 +937,10 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         renderer = self._ensure_renderer()
         renderer.disable_depth_rendering()
         renderer.update_scene(self._observation_data(), camera=self.save_camera_name)
-        self._frame_buffer.append(renderer.render().copy())
+        frame = renderer.render().copy()
+        self._frame_buffer.append(frame)
+        if self.on_frame is not None:
+            self.on_frame(frame)
 
     def render(self, mode: str = "rgb_array") -> np.ndarray:  # type: ignore[override]
         camera = self.save_camera_name if self.policy_camera_modalities is None else self.primary_camera

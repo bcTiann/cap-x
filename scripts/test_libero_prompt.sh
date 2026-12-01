@@ -11,7 +11,8 @@ SUITE="libero_object_swap"
 TASK_ID=0
 TRIALS=5
 WORKERS=1
-OUTPUT_DIR="./outputs/test_libero_prompt"
+EXPERIMENTS_ROOT=$(python3 -c 'from capx.utils.experiment_paths import experiments_root; print(experiments_root())')
+OUTPUT_DIR="$EXPERIMENTS_ROOT/test_libero_prompt"
 CONFIG_BASE="env_configs/libero_pick_place/franka_libero_pick_place_vdm_reduced_skill_library.yaml"
 
 echo "=== Quick Prompt Test: $SUITE task $TASK_ID ==="
@@ -47,7 +48,7 @@ if [ "$MISSING" = true ]; then
     echo ""
     echo "ERROR: Some servers are not running. Start them first with:"
     echo "  bash scripts/start_servers_and_eval.sh"
-    echo "Or start them individually (see logs/ for output)."
+    echo "Server logs: $EXPERIMENTS_ROOT/logs"
     exit 1
 fi
 
@@ -58,34 +59,37 @@ echo "=== All servers healthy. Generating test config... ==="
 mkdir -p "$OUTPUT_DIR"
 TEST_CONFIG="$OUTPUT_DIR/test_config.yaml"
 
-python3 -c "
-import yaml, copy
+python3 - "$CONFIG_BASE" "$TEST_CONFIG" "$OUTPUT_DIR/run" "$SUITE" "$TASK_ID" "$TRIALS" "$WORKERS" <<'PY_CONFIG'
+import sys
+import yaml
 
-with open('$CONFIG_BASE') as f:
+config_base, test_config, output_dir, suite, task_id, trials, workers = sys.argv[1:]
+
+with open(config_base) as f:
     config = yaml.safe_load(f)
 
 config['env']['cfg']['low_level'] = {
     '_target_': 'capx.envs.simulators.libero.FrankaLiberoEnv',
-    'suite_name': '$SUITE',
-    'task_id': $TASK_ID,
+    'suite_name': suite,
+    'task_id': int(task_id),
     'privileged': False,
     'max_steps': 4000,
     'seed': None,
     'enable_render': False,
     'viser_debug': False,
 }
-config['trials'] = $TRIALS
-config['num_workers'] = $WORKERS
+config['trials'] = int(trials)
+config['num_workers'] = int(workers)
 config['record_video'] = False
 config['use_parallel_ensemble'] = False
 config['use_multimodel'] = False
-config['output_dir'] = '$OUTPUT_DIR/run'
+config['output_dir'] = output_dir
 
-with open('$TEST_CONFIG', 'w') as f:
+with open(test_config, 'w') as f:
     yaml.dump(config, f)
 
-print(f'Config written to $TEST_CONFIG')
-"
+print(f'Config written to {test_config}')
+PY_CONFIG
 
 echo ""
 echo "=== Launching evaluation ==="

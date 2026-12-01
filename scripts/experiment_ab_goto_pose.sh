@@ -13,8 +13,9 @@ SUITE="libero_object_swap"
 TRIALS=10
 NUM_WORKERS=4
 
-OUTPUT_A="outputs/experiment_A_no_goto"
-OUTPUT_B="outputs/experiment_B_goto_pose"
+EXPERIMENTS_ROOT=$(python3 -c 'from capx.utils.experiment_paths import experiments_root; print(experiments_root())')
+OUTPUT_A="$EXPERIMENTS_ROOT/experiment_A_no_goto"
+OUTPUT_B="$EXPERIMENTS_ROOT/experiment_B_goto_pose"
 
 echo "========================================================================"
 echo "A/B Test: goto_pose vs solve_ik+move_to_joints"
@@ -85,11 +86,11 @@ print_results() {
             [ -d "$run_dir" ] || continue
             successes=0
             trials_found=0
-            for result_file in "$run_dir"*/result.json 2>/dev/null; do
+            for result_file in "$run_dir"*/result.json; do
                 [ -f "$result_file" ] || continue
                 trials_found=$((trials_found + 1))
                 # Check if success
-                if python3 -c "import json; r=json.load(open('$result_file')); exit(0 if r.get('success', False) or r.get('reward', 0) >= 1.0 else 1)" 2>/dev/null; then
+                if python3 -c "import json, sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r.get('success', False) or r.get('reward', 0) >= 1.0 else 1)" "$result_file" 2>/dev/null; then
                     successes=$((successes + 1))
                 fi
             done

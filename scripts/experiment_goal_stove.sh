@@ -38,7 +38,8 @@ echo "All servers healthy."
 echo ""
 
 # ── 2. Create task-specific YAML config ─────────────────────────────────────
-OUTPUT_DIR="./outputs/experiment_goal_stove"
+EXPERIMENTS_ROOT=$(python3 -c 'from capx.utils.experiment_paths import experiments_root; print(experiments_root())')
+OUTPUT_DIR="$EXPERIMENTS_ROOT/experiment_goal_stove"
 mkdir -p "$OUTPUT_DIR"
 
 CONFIG_PATH="${OUTPUT_DIR}/config_goal_stove.yaml"
@@ -145,7 +146,6 @@ api_servers:
   host: 127.0.0.1
 record_video: true
 evolve_skill_library: false
-output_dir: ./outputs/experiment_goal_stove/run
 use_img_differencing: true
 use_wrist_camera: true
 use_parallel_ensemble: true
@@ -166,6 +166,7 @@ source .venv-libero/bin/activate
 CUDA_VISIBLE_DEVICES="" MUJOCO_GL=egl TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
 python -m capx.envs.launch \
     --config-path "$CONFIG_PATH" \
+    --output-dir "$OUTPUT_DIR/run" \
     --total-trials 10 \
     --num-workers 1 \
     2>&1 | tee "${OUTPUT_DIR}/experiment.log"

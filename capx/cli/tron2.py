@@ -21,18 +21,17 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 from threading import Event, Lock
 import time
 from urllib.error import URLError
 from urllib.parse import quote
 from urllib.request import ProxyHandler, build_opener
 
-from tron2_paths import TRON2_REPO
+from capx.utils.experiment_paths import REPO_ROOT, experiments_root
 
 
-HERE = Path(__file__).resolve().parent
-RUNNER = HERE / "tron2_runner"
-RUNS = TRON2_REPO / "outputs" / "tron2_dashboard_runs"
+A800_SCRIPTS = REPO_ROOT / "scripts" / "tron2"
 MODEL = "Qwen/Qwen3.8-27B"
 VDM_MODEL = "openai/codex-cli-vdm"
 BUNDLED_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
@@ -40,6 +39,15 @@ EVENT_PREFIX = "CAPX_EVENT\t"
 TIERS = ("M1", "M2", "M3")
 CONDITIONS = TIERS + tuple(f"{variant}:{tier}" for variant in ("v1", "v2") for tier in TIERS)
 TASKS = ("cube-lift", "cube-stack")
+SIM_PATHS = {
+    "sim_repo": "repo",
+    "sim_python": "python",
+    "sim_controller": "vendor",
+    "sim_sdk": "sdk",
+    "sim_fixture": "fixture",
+    "sim_runtime": "runtime",
+    "sim_runs": "runs",
+}
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 HTTP = build_opener(ProxyHandler({}))
 
@@ -129,8 +137,8 @@ def dashboard(root, port, first_episode):
         raise RuntimeError(f"Port {port} is serving another dashboard version. Use --dashboard-port {port + 1}.")
     with (root / "dashboard.log").open("ab") as log:
         process = subprocess.Popen([
-            sys.executable, str(HERE / "dashboard.py"), "serve", "--port", str(port),
-        ], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            sys.executable, "-m", "capx.web.dashboard", "--runs-dir", str(root.parent), "--port", str(port),
+        ], cwd=REPO_ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     for _ in range(30):
         if process.poll() is not None:
             break
@@ -167,8 +175,8 @@ def open_vdm(stack, sim, root, cli):
     env.setdefault("CAPX_CODEX_VDM_TIMEOUT", "180")
     with (root / "vdm.log").open("ab") as log:
         process = subprocess.Popen([
-            sys.executable, str(HERE / "codex_vdm_server.py"), cli, str(local),
-        ], stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+            sys.executable, "-m", "capx.cli.codex_vdm_server", cli, str(local),
+        ], cwd=REPO_ROOT, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
     stack.callback(stop_local, process)
     process.stdin.write((token + "\n").encode())
     process.stdin.close()
@@ -186,7 +194,7 @@ def open_vdm(stack, sim, root, cli):
 
 
 def stop_owned_a800(a800, owned):
-    with (RUNNER / "stop_a800.py").open("rb") as script:
+    with (A800_SCRIPTS / "stop_a800.py").open("rb") as script:
         result = subprocess.run(a800.command(["python3", "-", *owned]), stdin=script)
     if result.returncode:
         print(f"A800 cleanup returned {result.returncode}. Owned run directory {owned[0]}", file=sys.stderr)
@@ -200,7 +208,7 @@ def open_model(stack, sim, a800, args, root, *, image_limit, with_vdm):
         command = ["bash", "-s", "--", args.a800_gpu, args.a800_base or "", image_limit]
         if args.a800_max_model_len is not None:
             command.append(args.a800_max_model_len)
-        with (RUNNER / "start_a800.sh").open("rb") as script:
+        with (A800_SCRIPTS / "start_a800.sh").open("rb") as script:
             result = a800.run(*command, stdin=script, stdout=subprocess.PIPE)
         owned = re.search(rb"^RUN_DIR=([^\r\n]+) PID=(\d+) PORT=(\d+) GPU=(\d+)$", result.stdout, re.MULTILINE)
         if not owned:
@@ -241,9 +249,10 @@ def open_model(stack, sim, a800, args, root, *, image_limit, with_vdm):
 
 
 def prepare_remote_run(sim, root, manifest):
-    repo = manifest["settings"]["repo"]
+    settings = manifest["settings"]
+    repo = settings["repo"]
     revision = ["rev-parse", "--verify", "HEAD"]
-    local = subprocess.check_output(["git", "-C", TRON2_REPO, *revision], text=True).strip()
+    local = subprocess.check_output(["git", "-C", REPO_ROOT, *revision], text=True).strip()
     remote = sim.run("git", "-C", repo, *revision, capture_output=True, text=True).stdout.strip()
     if local != remote:
         raise RuntimeError(
@@ -254,14 +263,17 @@ def prepare_remote_run(sim, root, manifest):
         "git", "-C", repo, "status", "--porcelain", "--untracked-files=normal", capture_output=True, text=True,
     ).stdout.splitlines()
     if "remote_root" not in manifest:
-        result = sim.run("mktemp", "-d", manifest["settings"]["runtime"] + "/mac-tron2.XXXXXXXX", capture_output=True, text=True)
+        sim.run("mkdir", "-p", "--", settings["runs"], settings["runtime"])
+        remote_template = PurePosixPath(settings["runs"]) / f"{root.name}.XXXXXXXX"
+        result = sim.run("mktemp", "-d", remote_template, capture_output=True, text=True)
         manifest["remote_root"] = result.stdout.strip()
         save_manifest(root, manifest)
     return {"repo": repo, "git_head": remote, "working_tree_changes": changes}
 
 
 def verify_vision(sim, manifest, endpoint, token=None, *, image_count=1):
-    repo = PurePosixPath(manifest["settings"]["repo"])
+    settings = manifest["settings"]
+    repo = settings["repo"]
     port, model = endpoint
     probe = (
         "import sys\n"
@@ -271,7 +283,7 @@ def verify_vision(sim, manifest, endpoint, token=None, *, image_count=1):
     )
     print(f"Checking {model} on loopback port {port} with {image_count} image(s).", flush=True)
     sim.run("env", f"PYTHONPATH={repo}", "NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost",
-            repo / ".venv/bin/python", "-c", probe, model, f"http://127.0.0.1:{port}/v1/chat/completions",
+            settings["python"], "-c", probe, model, f"http://127.0.0.1:{port}/v1/chat/completions",
             image_count, input=token + "\n" if token else "", text=True)
 
 
@@ -377,10 +389,11 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
     update_episode(root, manifest, manifest_lock, episode, state="running", active_attempt=relative)
     settings = manifest["settings"]
     remote = PurePosixPath(manifest["remote_root"]) / relative
-    entry = PurePosixPath(settings["repo"]) / "codex-vdm-mac" / "tron2_runner" / "remote_episode.py"
+    entry = PurePosixPath(settings["repo"]) / "capx" / "cli" / "tron2_episode.py"
     command = [
-        "python3", entry, "--attempt", remote, "--repo", settings["repo"], "--vendor", settings["vendor"],
-        "--runtime", settings["runtime"], "--variant", episode["variant"], "--tier", episode["tier"],
+        settings["python"], entry, "--attempt", remote, "--repo", settings["repo"], "--vendor", settings["vendor"],
+        "--runtime", settings["runtime"], "--python", settings["python"], "--sdk", settings["sdk"],
+        "--fixture", settings["fixture"], "--variant", episode["variant"], "--tier", episode["tier"],
         "--seed", episode["seed"], "--blocks", settings["blocks"], "--jitter", settings["jitter"],
         "--model", MODEL, "--model-port", model_port, "--vdm-port", vdm_port, "--gpu", gpu,
         "--task", settings.get("task", "cube-lift"),
@@ -453,6 +466,40 @@ def write_report(root, manifest):
     save_bytes(root / "recordings.md", ("\n".join(lines) + "\n").encode())
 
 
+def apply_site_config(parser, args):
+    if args.site_config is None:
+        return
+    converters = dict.fromkeys((*SIM_PATHS, "a800_base"), PurePosixPath)
+    converters.update(sim_host=str, a800_host=str, runs_dir=Path)
+    try:
+        with args.site_config.expanduser().open("rb") as source:
+            config = tomllib.load(source)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    for key, value in config.items():
+        if key not in converters or not isinstance(value, str) or not value.strip():
+            parser.error(f"Invalid site setting {key!r}. See configs/tron2.example.toml.")
+        if getattr(args, key) is None:
+            setattr(args, key, converters[key](value))
+
+
+def simulation_settings(parser, paths, saved=None):
+    settings = {**(saved or {}), **paths}
+    if "repo" in settings:
+        settings.setdefault("python", str(PurePosixPath(settings["repo"]) / ".venv" / "bin" / "python"))
+    if "runs" in settings:
+        settings.setdefault("runtime", settings["runs"])
+    missing = [
+        f"--{name.replace('_', '-')}" for name, key in SIM_PATHS.items()
+        if not isinstance(settings.get(key), str) or not PurePosixPath(settings[key]).is_absolute()
+    ]
+    if missing:
+        parser.error(f"Set absolute simulation-host paths via --site-config or: {', '.join(missing)}")
+    if PurePosixPath(settings["runs"]).is_relative_to(settings["repo"]):
+        parser.error("--sim-runs must be outside the simulation repository.")
+    return settings
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     identifier = parser.add_mutually_exclusive_group()
@@ -478,13 +525,23 @@ def main():
     a800_service.add_argument("--a800-max-model-len", type=int, metavar="TOKENS",
                               help="Context limit for a new A800 service. Defaults to 65536 tokens.")
     parser.add_argument("--dashboard-port", type=int, default=8120)
-    parser.add_argument("--a800-host", default="A800")
-    parser.add_argument("--sim-host", default="4090w")
-    parser.add_argument("--sim-base", type=PurePosixPath, default=os.environ.get("CAPX_TRON2_SIM_BASE") or None,
-                        help="Absolute simulation host workspace path (or CAPX_TRON2_SIM_BASE).")
-    parser.add_argument("--a800-base", type=PurePosixPath, default=os.environ.get("CAPX_A800_BASE") or None,
-                        help="Absolute inference host workspace path (or CAPX_A800_BASE). Defaults to its home directory.")
+    parser.add_argument("--site-config", type=Path, help="TOML machine settings. See configs/tron2.example.toml.")
+    parser.add_argument("--runs-dir", type=Path, help="Local TRON2 result directory.")
+    parser.add_argument("--sim-host", help="Simulation host SSH alias. Defaults to 4090w.")
+    parser.add_argument("--a800-host", help="Inference host SSH alias. Defaults to A800.")
+    parser.add_argument("--sim-repo", type=PurePosixPath, help="Repository on the simulation host.")
+    parser.add_argument("--sim-python", type=PurePosixPath, help="Simulation Python. Defaults to the checkout's .venv.")
+    parser.add_argument("--sim-controller", type=PurePosixPath, help="LimX controller pack on the simulation host.")
+    parser.add_argument("--sim-sdk", type=PurePosixPath, help="LimX SDK on the simulation host.")
+    parser.add_argument("--sim-fixture", type=PurePosixPath, help="Isolated /opt fixture on the simulation host.")
+    parser.add_argument("--sim-runs", type=PurePosixPath, help="Remote experiment output outside the repository.")
+    parser.add_argument("--sim-runtime", type=PurePosixPath, help="Shared GPU lease directory. Defaults to --sim-runs.")
+    parser.add_argument("--a800-base", type=PurePosixPath,
+                        help="Inference host workspace path (or CAPX_A800_BASE). Defaults to its home directory.")
     args = parser.parse_args()
+    apply_site_config(parser, args)
+    if args.a800_base is None and (a800_base := os.environ.get("CAPX_A800_BASE")):
+        args.a800_base = PurePosixPath(a800_base)
     budgets = args.max_code_blocks if args.max_code_blocks is not None else 4
     seeds = args.seeds if args.seeds is not None else [4]
     if budgets < 1 or min(seeds) < 0 or len(set(seeds)) != len(seeds):
@@ -506,24 +563,24 @@ def main():
         if port is not None and not 1 <= port <= 65535:
             parser.error("Ports must be between 1 and 65535.")
     for host in (args.sim_host, args.a800_host):
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*", host):
+        if host is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*", host):
             parser.error("Hosts must be SSH aliases or user@host.")
-    for option, path in (("--sim-base", args.sim_base), ("--a800-base", args.a800_base)):
-        if path is not None and not path.is_absolute():
-            parser.error(f"{option} must be an absolute path on its remote host.")
-    if args.resume is None and args.sim_base is None:
-        parser.error("Set --sim-base or CAPX_TRON2_SIM_BASE for a new run.")
+    if args.a800_base is not None and not args.a800_base.is_absolute():
+        parser.error("--a800-base must be an absolute path on the inference host.")
+    paths = {key: str(value) for name, key in SIM_PATHS.items() if (value := getattr(args, name)) is not None}
     identifier = args.resume or args.run_id or (datetime.now().strftime("tron2_%Y%m%d_%H%M%S_") + secrets.token_hex(3))
     if not RUN_ID.fullmatch(identifier):
         parser.error("Use a run ID containing letters, numbers, dashes or underscores.")
-    root = RUNS / identifier
+    runs_dir = (args.runs_dir or (experiments_root() / "tron2_dashboard_runs")).expanduser().resolve()
+    if runs_dir.is_relative_to(REPO_ROOT):
+        parser.error("--runs-dir must be outside the repository.")
+    root = runs_dir / identifier
     if not args.resume:
+        settings = simulation_settings(parser, paths)
         root.mkdir(mode=0o700, parents=True)
-        base = args.sim_base
         manifest = {"run_id": identifier, "settings": {
-            "repo": str(base / "tron2-sim"), "vendor": str(base / "tron2_manipulation_controller"),
-            "runtime": str(base / "tron2-route2-runtime"), "blocks": budgets, "jitter": 0.02,
-            "sim_host": args.sim_host, "a800_host": args.a800_host,
+            **settings, "blocks": budgets, "jitter": 0.02,
+            "sim_host": args.sim_host or "4090w", "a800_host": args.a800_host or "A800",
             "a800_base": str(args.a800_base) if args.a800_base is not None else None,
             "task": args.task or "cube-lift", "vdm_backend": args.vdm_backend or "codex",
             "workers": args.workers, "sim_gpu": args.sim_gpu, "sim_gpus": args.sim_gpus,
@@ -544,6 +601,11 @@ def main():
         except BlockingIOError as error:
             raise RuntimeError(f"Run {identifier} is already active.") from error
         manifest = read_json(root / "manifest.json")
+        if args.resume:
+            manifest["settings"] = simulation_settings(parser, paths, manifest["settings"])
+            for key in ("sim_host", "a800_host", "a800_base"):
+                if (value := getattr(args, key)) is not None:
+                    manifest["settings"][key] = str(value)
         if args.a800_base is None and (saved_base := manifest["settings"].get("a800_base")):
             args.a800_base = PurePosixPath(saved_base)
         if args.workers is None and args.sim_gpu is None and args.sim_gpus is None:

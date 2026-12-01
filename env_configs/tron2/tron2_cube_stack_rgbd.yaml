@@ -1,0 +1,39 @@
+env:
+  _target_: capx.envs.tasks.tron2.rgbd_tasks.Tron2CubeStackRgbdCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level: tron2_cube_stack_onboard
+    privileged: false
+    enable_render: true
+    apis:
+      - Tron2RgbdNoCgnHighApi
+    multi_turn_prompt: |
+      Task: place the red cube on top of the green cube with the left arm and open the gripper.
+      The following Python has already run in this episode:
+      ```python
+      {executed_code}
+      ```
+      Console stdout:
+      ```
+      {console_stdout}
+      ```
+      Console stderr:
+      ```
+      {console_stderr}
+      ```
+      Use the observed cube and gripper state and the measured TCP to decide what
+      still needs to happen. A rejected or missed motion returns False and a safety
+      stop interrupts the code block. Verify the cube's position after release
+      before finishing. If more action or a check is needed, reply REGENERATE
+      followed by a fenced Python code block. Reply FINISH if the task is done.
+
+api_servers:
+  - _target_: capx.serving.launch_sam3_server.main
+    device: cuda
+    host: 127.0.0.1
+    port: 8114
+
+record_video: true
+save_multiturn_prompts: true
+trials: 1
+num_workers: 1
