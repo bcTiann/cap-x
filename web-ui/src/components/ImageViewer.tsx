@@ -17,7 +17,7 @@ export function ImageViewer({ src, alt, className }: ImageViewerProps) {
   }, [isExpanded]);
 
   // Handle both data URIs and plain base64 strings
-  const imageSrc = src.startsWith('data:') || src.startsWith('http')
+  const imageSrc = src.startsWith('data:') || src.startsWith('http') || src.startsWith('/')
     ? src
     : `data:image/jpeg;base64,${src}`;
 

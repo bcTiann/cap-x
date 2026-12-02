@@ -7,6 +7,7 @@ interface ExecutionDetailDropdownProps {
   steps: ExecutionStepData[];
   blockIndex: number;
   isExecuting?: boolean;
+  raw?: boolean;
 }
 
 function ImageGrid({ images, maxVisible = 4 }: { images: string[]; maxVisible?: number }) {
@@ -55,7 +56,7 @@ function ImageGrid({ images, maxVisible = 4 }: { images: string[]; maxVisible?: 
   );
 }
 
-function ExecutionStep({ step }: { step: ExecutionStepData }) {
+function ExecutionStep({ step, raw }: { step: ExecutionStepData; raw?: boolean }) {
   const isHighlighted = step.highlight === true;
 
   return (
@@ -77,7 +78,7 @@ function ExecutionStep({ step }: { step: ExecutionStepData }) {
       <div className={`text-sm prose prose-sm max-w-none prose-invert ${
         isHighlighted ? 'text-accent-light' : 'text-text-secondary'
       }`}>
-        <ReactMarkdown>{step.text}</ReactMarkdown>
+        {raw ? <pre className="whitespace-pre-wrap break-words">{step.text}</pre> : <ReactMarkdown>{step.text}</ReactMarkdown>}
       </div>
       {step.images.length > 0 && (
         <ImageGrid images={step.images} maxVisible={4} />
@@ -86,7 +87,7 @@ function ExecutionStep({ step }: { step: ExecutionStepData }) {
   );
 }
 
-export function ExecutionDetailDropdown({ steps, blockIndex, isExecuting }: ExecutionDetailDropdownProps) {
+export function ExecutionDetailDropdown({ steps, blockIndex, isExecuting, raw }: ExecutionDetailDropdownProps) {
   const [expanded, setExpanded] = useState(true);
 
   if (steps.length === 0) return null;
@@ -120,7 +121,7 @@ export function ExecutionDetailDropdown({ steps, blockIndex, isExecuting }: Exec
       {expanded && (
         <div className="px-3 pb-3 pt-1 space-y-2">
           {steps.map((step, idx) => (
-            <ExecutionStep key={idx} step={step} />
+            <ExecutionStep key={step.stepIndex ?? idx} step={step} raw={raw} />
           ))}
         </div>
       )}

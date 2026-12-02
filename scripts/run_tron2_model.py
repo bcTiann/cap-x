@@ -288,12 +288,12 @@ def _evaluate(
     if privileged != (cli.tier == "S1"):
         raise ValueError(f"The {cli.tier} config has an unexpected privileged-observation setting")
 
-    post = capture_frame = None
+    post = capture_frame = observe = None
     if cli.dashboard_events is not None:
         from capx.web.dashboard_instrumentation import trace_evaluation
 
         stream = resources.enter_context(cli.dashboard_events.open("a", encoding="utf-8", buffering=1))
-        post, capture_frame = resources.enter_context(trace_evaluation(
+        post, capture_frame, observe = resources.enter_context(trace_evaluation(
             model_url, vdm_url, vdm_model, (coding_api_key, vdm_api_key), stream, stream_qwen=use_rgbd,
         ))
 
@@ -327,6 +327,7 @@ def _evaluate(
         timeout_seconds=cli.trial_timeout, max_code_blocks=cli.max_code_blocks or 11,
         coding_request=coding_request, visual_request=visual_request, cameras=cameras,
         console_feedback=console_feedback,
+        observer=observe if os.getenv("CAPX_WEB_V1") == "1" else None,
     )
     config["trial_options"] = options
     cli.output_dir.mkdir()

@@ -27,6 +27,7 @@ from PIL import Image
 from capx.envs.configs.instantiate import instantiate
 from capx.envs.tasks.base import CodeExecutionEnvBase
 from capx.harness.settings import CameraLabels, DEFAULT_TRIAL_OPTIONS
+from capx.harness.telemetry import observe_block
 
 from capx.llm.client import (
     VLM_MODELS,
@@ -844,7 +845,11 @@ def _run_single_trial(
         # Record frame index before step
         frame_start = env.get_video_frame_count() if recording_frames else 0
 
-        obs_next, reward, terminated, truncated, info_step = env.step(code)
+        with observe_block(trial_options.observer, code_block_idx, code) as emit:
+            obs_next, reward, terminated, truncated, info_step = env.step(code)
+            if emit is not None:
+                emit("execution.finished", sandbox_rc=info_step.get("sandbox_rc"),
+                     stdout=info_step.get("stdout"), stderr=info_step.get("stderr"))
 
         if config.get("record_turn_metrics", False):
             with open(os.path.join(config["output_dir"], "turn_metrics.jsonl"), "a", encoding="utf-8") as metrics:

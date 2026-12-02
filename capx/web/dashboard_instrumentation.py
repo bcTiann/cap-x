@@ -329,7 +329,10 @@ def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, 
     preview_thread = threading.Thread(target=publish_frames, name="capx-dashboard-camera", daemon=True)
     preview_thread.start()
     try:
-        yield traced_post, capture_frame
+        def observe(kind, **fields):
+            emit(type="observation", kind=kind, **_redact(fields, sorted(secrets, key=len, reverse=True)))
+
+        yield traced_post, capture_frame, observe
     finally:
         with frame_ready:
             closed = True

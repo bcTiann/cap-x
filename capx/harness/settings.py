@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+
+from capx.harness.telemetry import Observer
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -31,6 +33,7 @@ class TrialOptions:
     visual_request: ModelRequestOptions | None = None
     cameras: CameraLabels | None = None
     console_feedback: Callable[[str], str] | None = None
+    observer: Observer | None = None
 
     def __post_init__(self) -> None:
         if self.timeout_seconds < 1:

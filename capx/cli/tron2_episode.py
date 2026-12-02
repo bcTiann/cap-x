@@ -150,6 +150,8 @@ def run(args):
             OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2", MKL_NUM_THREADS="2",
             NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost",
         )
+        if args.web_ui_preview:
+            env["CAPX_WEB_V1"] = "1"
         url = "http://127.0.0.1:{}/v1/chat/completions"
         command = [
             "bash", "scripts/run_tron2_route2.sh", str(args.vendor), str(args.fixture), str(output),
@@ -213,6 +215,7 @@ def main():
     parser.add_argument("--jitter", type=float, required=True)
     parser.add_argument("--task", choices=("cube-lift", "cube-stack"), default="cube-lift")
     parser.add_argument("--vdm-model", default=CODEX_VDM_MODEL)
+    parser.add_argument("--web-ui-preview", action="store_true")
     parser.add_argument("--reuse-verified-vision", action="store_true")
     parser.add_argument("--wait-for-gpu", action="store_true", help="Wait for an idle GPU with --gpu auto.")
     args = parser.parse_args()

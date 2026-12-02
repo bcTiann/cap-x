@@ -287,11 +287,17 @@ def verify_vision(sim, manifest, endpoint, token=None, *, image_count=1):
             image_count, input=token + "\n" if token else "", text=True)
 
 
-def record_event(attempt, index, event, prefix=""):
+def record_event(attempt, index, event, prefix="", *, recorder=None):
     if event["type"] == "frame":
         image = base64.b64decode(event["jpeg"], validate=True)
         if image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9"):
             save_bytes(attempt / "latest.jpg", image)
+            if recorder is not None:
+                recorder.capture(event)
+        return index
+    if recorder is not None:
+        recorder.capture(event)
+    if event["type"] == "observation":
         return index
     payload = json.dumps(event, ensure_ascii=False).encode()
     save_bytes(attempt / "events" / f"{index:08d}.json", payload)
@@ -367,7 +373,7 @@ def update_episode(root, manifest, lock, episode, **values):
 
 
 def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, *, vdm_model, source_provenance,
-                reuse_verified_vision, manifest_lock, wait_for_gpu=False, stop=None):
+                reuse_verified_vision, manifest_lock, wait_for_gpu=False, stop=None, web_ui_preview=False):
     old = episode.get("active_attempt")
     if old:
         remote_old = PurePosixPath(manifest["remote_root"]) / old
@@ -398,6 +404,16 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
         "--model", MODEL, "--model-port", model_port, "--vdm-port", vdm_port, "--gpu", gpu,
         "--task", settings.get("task", "cube-lift"),
     ]
+    recorder = None
+    if web_ui_preview:
+        command.append("--web-ui-preview")
+        try:
+            from capx.web.records import AttemptRecorder
+
+            recorder = AttemptRecorder(attempt, root.name, episode["id"], seed=episode["seed"],
+                                       task=settings.get("task", "cube-lift"), profile=episode["tier"], model=MODEL)
+        except OSError as error:
+            print(f"Could not start Web UI recording: {error}", file=sys.stderr)
     if episode["tier"] == "M3":
         command.extend(["--vdm-model", vdm_model])
     if reuse_verified_vision:
@@ -417,7 +433,7 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
         for raw in episode_lines(process.stdout, stop):
             line = raw.decode("utf-8", errors="replace")
             if line.startswith(EVENT_PREFIX):
-                count = record_event(attempt, count, json.loads(line[len(EVENT_PREFIX):]), prefix)
+                count = record_event(attempt, count, json.loads(line[len(EVENT_PREFIX):]), prefix, recorder=recorder)
             else:
                 print(prefix + line, end="", flush=True)
         interrupted = stop is not None and stop.is_set()
@@ -432,13 +448,19 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
             if not interrupted:
                 for line in remaining.decode("utf-8", errors="replace").splitlines():
                     if line.startswith(EVENT_PREFIX):
-                        count = record_event(attempt, count, json.loads(line[len(EVENT_PREFIX):]), prefix)
+                        count = record_event(attempt, count, json.loads(line[len(EVENT_PREFIX):]), prefix, recorder=recorder)
         except subprocess.TimeoutExpired:
             stop_local(process)
         update_episode(root, manifest, manifest_lock, episode, state="interrupted" if interrupted else "error")
         download(sim, remote, attempt)
-        if completed(attempt):
+        result = completed(attempt)
+        if result:
             update_episode(root, manifest, manifest_lock, episode, state="complete")
+        if recorder is not None:
+            try:
+                recorder.finish("complete" if result else "interrupted" if interrupted else "error", result)
+            except (OSError, TypeError, ValueError) as error:
+                print(f"Could not finish Web UI recording: {error}", file=sys.stderr)
     if interrupted and stop is None:
         raise KeyboardInterrupt
     try:
@@ -524,6 +546,7 @@ def main():
                               help="Attach to a running A800 loopback endpoint instead of starting one.")
     a800_service.add_argument("--a800-max-model-len", type=int, metavar="TOKENS",
                               help="Context limit for a new A800 service. Defaults to 65536 tokens.")
+    parser.add_argument("--web-ui-preview", action="store_true", help="Also record new attempts for the React UI preview.")
     parser.add_argument("--dashboard-port", type=int, default=8120)
     parser.add_argument("--site-config", type=Path, help="TOML machine settings. See configs/tron2.example.toml.")
     parser.add_argument("--runs-dir", type=Path, help="Local TRON2 result directory.")
@@ -694,7 +717,8 @@ def run(root, manifest, args):
                 return run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu,
                                    vdm_model=vdm_model, source_provenance=source_provenance,
                                    reuse_verified_vision=endpoint in verified_vision,
-                                   manifest_lock=manifest_lock, wait_for_gpu=args.workers is not None, stop=stop)
+                                   manifest_lock=manifest_lock, wait_for_gpu=args.workers is not None, stop=stop,
+                                   web_ui_preview=args.web_ui_preview)
 
             def report(episode):
                 with manifest_lock:
