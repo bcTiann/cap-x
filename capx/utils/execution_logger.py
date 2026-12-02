@@ -31,10 +31,15 @@ import base64
 import io
 import json
 import logging
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from threading import Lock, RLock
+from typing import Any, Awaitable, Callable, Iterator
+from uuid import uuid4
 
 import numpy as np
 from PIL import Image
@@ -57,9 +62,14 @@ class ExecutionStep:
     timestamp: str = field(default_factory=_utc_now_iso)
     step_index: int = 0
     highlight: bool = False  # If True, display with highlighted color scheme
+    attempt_id: str | None = None
+    block_id: str | None = None
+    step_id: str | None = None
+    status: str | None = None
+    details: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "tool_name": self.tool_name,
             "text": self.text,
             "images": self.images,
@@ -67,6 +77,9 @@ class ExecutionStep:
             "step_index": self.step_index,
             "highlight": self.highlight,
         }
+        result.update((name, value) for name in ("attempt_id", "block_id", "step_id", "status", "details")
+                      if (value := getattr(self, name)) is not None)
+        return result
 
     def to_vlm_format(self, include_images: bool = True) -> dict[str, Any]:
         """Format for VLM analysis - can include images as base64."""
@@ -160,12 +173,128 @@ class ExecutionHistory:
                     logger.warning(f"Failed to save image: {e}")
 
 
-# Global storage for all execution histories in current session
-_all_histories: list[ExecutionHistory] = []
-_current_history: ExecutionHistory | None = None
-_emit_callback: Callable[[ExecutionStep], None] | None = None
-_emit_callback_async: Callable[[ExecutionStep], Any] | None = None
-_auto_init_enabled: bool = True  # Auto-initialize context on first log_step
+@dataclass(eq=False)
+class _ExecutionSession:
+    attempt_id: str
+    histories: list[ExecutionHistory] = field(default_factory=list)
+    lock: Any = field(default_factory=Lock)
+    closed: bool = False
+
+
+@dataclass(eq=False)
+class _ExecutionContext:
+    session: _ExecutionSession
+    history: ExecutionHistory
+    emit_callback: Callable[[ExecutionStep], None] | None = None
+    emit_callback_async: Callable[[ExecutionStep], Awaitable[None]] | None = None
+    loop: asyncio.AbstractEventLoop | None = None
+    lock: Any = field(default_factory=RLock)
+    closed: bool = False
+
+
+@dataclass(frozen=True)
+class StepHandle:
+    """A reference to a particular tool call within its original code block."""
+
+    _context: _ExecutionContext = field(repr=False)
+    step_index: int
+
+
+_session: ContextVar[_ExecutionSession | None] = ContextVar("execution_session", default=None)
+_context: ContextVar[_ExecutionContext | None] = ContextVar("execution_context", default=None)
+_last_step: ContextVar[StepHandle | None] = ContextVar("execution_step", default=None)
+_auto_init: ContextVar[bool] = ContextVar("execution_auto_init", default=True)
+
+
+def current_attempt_id() -> str | None:
+    session = _session.get()
+    return session.attempt_id if session is not None and not session.closed else None
+
+
+@contextmanager
+def execution_session(attempt_id: str | None = None) -> Iterator[None]:
+    """Isolate histories and execution contexts for one attempt."""
+    session = _ExecutionSession(attempt_id or uuid4().hex)
+    session_token = _session.set(session)
+    block_token = _context.set(None)
+    step_token = _last_step.set(None)
+    auto_init_token = _auto_init.set(_auto_init.get())
+    try:
+        yield
+    finally:
+        _finish_context(_context.get())
+        with session.lock:
+            session.closed = True
+        _auto_init.reset(auto_init_token)
+        _last_step.reset(step_token)
+        _context.reset(block_token)
+        _session.reset(session_token)
+
+
+def _active_session() -> _ExecutionSession:
+    session = _session.get()
+    if session is None or session.closed:
+        session = _ExecutionSession(uuid4().hex)
+        _session.set(session)
+    return session
+
+
+def _new_context(
+    code_block_index: int,
+    emit_callback: Callable[[ExecutionStep], None] | None,
+    emit_callback_async: Callable[[ExecutionStep], Awaitable[None]] | None,
+) -> _ExecutionContext:
+    loop = None
+    if emit_callback_async is not None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+    return _ExecutionContext(_active_session(), ExecutionHistory(code_block_index=code_block_index),
+                             emit_callback, emit_callback_async, loop)
+
+
+def _finish_context(context: _ExecutionContext | None) -> ExecutionHistory | None:
+    if context is None:
+        return None
+    with context.lock:
+        if context.closed:
+            return None
+        context.closed = True
+        context.history.end_time = _utc_now_iso()
+        context.emit_callback = context.emit_callback_async = None
+        with context.session.lock:
+            if not context.session.closed:
+                context.session.histories.append(context.history)
+        return context.history
+
+
+@contextmanager
+def execution_context(
+    code_block_index: int = 0,
+    *,
+    emit_callback: Callable[[ExecutionStep], None] | None = None,
+    emit_callback_async: Callable[[ExecutionStep], Awaitable[None]] | None = None,
+) -> Iterator[ExecutionHistory]:
+    """Open one code-block history, which can cross a worker via copy_context()."""
+    context = _new_context(code_block_index, emit_callback, emit_callback_async)
+    block_token = _context.set(context)
+    step_token = _last_step.set(None)
+    try:
+        yield context.history
+    finally:
+        _finish_context(context)
+        _last_step.reset(step_token)
+        _context.reset(block_token)
+
+
+def is_execution_observed() -> bool:
+    """Whether an active block is subscribed to tool observations."""
+    context = _context.get()
+    return (
+        context is not None and not context.closed and not context.session.closed
+        and (context.emit_callback is not None or context.emit_callback_async is not None)
+    )
 
 
 def _encode_image(image: np.ndarray | Image.Image | str) -> str:
@@ -193,74 +322,91 @@ def _encode_image(image: np.ndarray | Image.Image | str) -> str:
 def init_execution_context(
     code_block_index: int = 0,
     emit_callback: Callable[[ExecutionStep], None] | None = None,
-    emit_callback_async: Callable[[ExecutionStep], Any] | None = None,
+    emit_callback_async: Callable[[ExecutionStep], Awaitable[None]] | None = None,
 ) -> None:
-    """Initialize execution context for a new code block execution.
-
-    Args:
-        code_block_index: Index of the code block being executed
-        emit_callback: Sync callback to emit steps (called in thread, e.g., for WebSocket)
-        emit_callback_async: Async callback to emit steps
-    """
-    global _current_history, _emit_callback, _emit_callback_async
-
-    _current_history = ExecutionHistory(code_block_index=code_block_index)
-    _emit_callback = emit_callback
-    _emit_callback_async = emit_callback_async
-
-    logger.debug(f"Initialized execution context for block {code_block_index}")
+    """Open a block in the current context for callers using explicit init/finalize."""
+    _finish_context(_context.get())
+    _context.set(_new_context(code_block_index, emit_callback, emit_callback_async))
+    _last_step.set(None)
 
 
 def finalize_execution_context() -> ExecutionHistory | None:
-    """Finalize current execution context and return the history.
-
-    Returns:
-        The completed ExecutionHistory, or None if no context was active.
-    """
-    global _current_history, _emit_callback, _emit_callback_async, _all_histories
-
-    if _current_history is None:
-        return None
-
-    _current_history.end_time = _utc_now_iso()
-    history = _current_history
-    _all_histories.append(history)
-
-    _current_history = None
-    _emit_callback = None
-    _emit_callback_async = None
-
-    logger.debug(f"Finalized execution context with {len(history.steps)} steps")
+    """Finalize the current block without changing any other active context."""
+    history = _finish_context(_context.get())
+    _context.set(None)
+    _last_step.set(None)
     return history
 
 
 def clear_all_histories() -> None:
-    """Clear all stored execution histories and reset state."""
-    global _all_histories, _current_history, _emit_callback, _emit_callback_async
-    _all_histories = []
-    _current_history = None
-    _emit_callback = None
-    _emit_callback_async = None
+    """Clear histories in the current session only."""
+    finalize_execution_context()
+    session = _session.get()
+    if session is not None:
+        with session.lock:
+            session.histories.clear()
 
 
 def get_all_histories() -> list[ExecutionHistory]:
-    """Get all execution histories from current session."""
-    return _all_histories.copy()
+    """Return completed histories belonging to the current session."""
+    session = _session.get()
+    if session is None:
+        return []
+    with session.lock:
+        return session.histories.copy()
 
 
 def get_current_history() -> ExecutionHistory | None:
-    """Get the current active execution history."""
-    return _current_history
+    """Return the active block in the current context, if any."""
+    context = _context.get()
+    return context.history if context is not None and not context.closed and not context.session.closed else None
 
 
 def set_auto_init(enabled: bool) -> None:
-    """Enable or disable auto-initialization of execution context.
+    """Control implicit block creation for standalone logging in this context."""
+    _auto_init.set(enabled)
 
-    When enabled (default), calling log_step without an active context
-    will automatically create one. Disable this if you want strict control.
-    """
-    global _auto_init_enabled
-    _auto_init_enabled = enabled
+
+def _encoded_images(images):
+    encoded = []
+    if images is not None:
+        for image in images if isinstance(images, list) else [images]:
+            try:
+                encoded.append(_encode_image(image))
+            except Exception:
+                logger.warning("Failed to encode execution image", exc_info=True)
+    return encoded
+
+
+def _copy_details(details: dict[str, Any] | None) -> dict[str, Any] | None:
+    try:
+        return deepcopy(details) if isinstance(details, dict) else None
+    except Exception:
+        logger.warning("Could not copy execution detail", exc_info=True)
+        return None
+
+
+def _emit_step(context: _ExecutionContext, step: ExecutionStep) -> None:
+    if context.emit_callback is not None:
+        try:
+            context.emit_callback(replace(step, images=step.images.copy(), details=_copy_details(step.details)))
+        except Exception:
+            logger.warning("Failed to emit execution step", exc_info=True)
+
+    loop, callback = context.loop, context.emit_callback_async
+    if loop is not None and callback is not None and loop.is_running():
+        try:
+            snapshot = replace(step, images=step.images.copy(), details=_copy_details(step.details))
+
+            async def emit():
+                try:
+                    await callback(snapshot)
+                except Exception:
+                    logger.warning("Failed to emit asynchronous execution step", exc_info=True)
+
+            loop.call_soon_threadsafe(lambda: loop.create_task(emit()))
+        except RuntimeError:
+            logger.warning("Execution event loop closed before emitting step")
 
 
 def log_step(
@@ -268,119 +414,59 @@ def log_step(
     text: str,
     images: list[np.ndarray | Image.Image | str] | np.ndarray | Image.Image | str | None = None,
     highlight: bool = False,
-) -> None:
-    """Log an execution step.
+    *,
+    status: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> StepHandle | None:
+    """Record a step and return a handle for later updates to that exact tool call."""
+    context = _context.get()
+    if context is None and _auto_init.get():
+        init_execution_context()
+        context = _context.get()
+    if context is None or context.closed or context.session.closed:
+        return None
 
-    This function is designed to be called from within code execution
-    (e.g., from agibot_api.py methods). It works in both web UI mode
-    (with WebSocket callbacks) and standalone CLI mode.
-
-    In standalone mode (no init_execution_context called), steps are still
-    recorded and can be retrieved via get_all_histories().
-
-    Args:
-        tool_name: Name of the tool/API being called (e.g., "SAM3 Segmentation")
-        text: Description text (supports markdown)
-        images: Optional image(s) to display. Can be:
-            - numpy array (H, W, 3) RGB
-            - PIL Image
-            - Base64 string
-            - File path
-            - List of any of the above
-        highlight: If True, display with highlighted color scheme in UI
-
-    Example:
-        log_step("IK Planning", "Planning trajectory to target pose...")
-        log_step("Camera Capture", "Captured image:", images=rgb_image)
-        log_step("Detection", "Found objects:", images=[img1, img2, img3])
-        log_step("Result", "Task completed!", highlight=True)
-    """
-    global _current_history, _emit_callback, _emit_callback_async, _auto_init_enabled
-
-    # Auto-initialize context if not active and auto-init is enabled
-    if _current_history is None and _auto_init_enabled:
-        init_execution_context(code_block_index=0)
-        logger.debug("Auto-initialized execution context for standalone mode")
-
-    # Encode images
-    encoded_images: list[str] = []
-    if images is not None:
-        if not isinstance(images, list):
-            images = [images]
-        for img in images:
-            try:
-                encoded_images.append(_encode_image(img))
-            except Exception as e:
-                logger.warning(f"Failed to encode image: {e}")
-
-    step = ExecutionStep(
-        tool_name=tool_name,
-        text=text,
-        images=encoded_images,
-        highlight=highlight,
-    )
-
-    # Add to history if context is active
-    if _current_history is not None:
-        _current_history.add_step(step)
-
-    # Emit via callback (for web UI WebSocket)
-    if _emit_callback is not None:
-        try:
-            _emit_callback(step)
-        except Exception as e:
-            logger.warning(f"Failed to emit step via sync callback: {e}")
-
-    if _emit_callback_async is not None:
-        try:
-            # Schedule async callback - it will be awaited by the event loop
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                asyncio.run_coroutine_threadsafe(_emit_callback_async(step), loop)
-        except Exception as e:
-            logger.warning(f"Failed to emit step via async callback: {e}")
-
-    logger.debug(f"Logged step: {tool_name} - {text[:50]}...")
+    step = ExecutionStep(tool_name, text, _encoded_images(images), highlight=highlight,
+                         attempt_id=context.session.attempt_id, block_id=str(context.history.code_block_index),
+                         step_id=uuid4().hex, status=status, details=_copy_details(details))
+    with context.lock:
+        if context.closed or context.session.closed:
+            return None
+        context.history.add_step(step)
+        handle = StepHandle(context, step.step_index)
+        _last_step.set(handle)
+        _emit_step(context, step)
+        return handle
 
 
 def log_step_update(
     text: str | None = None,
     images: list[np.ndarray | Image.Image | str] | np.ndarray | Image.Image | str | None = None,
+    *,
+    step: StepHandle | None = None,
+    status: str | None = None,
+    details: dict[str, Any] | None = None,
 ) -> None:
-    """Update the last logged step with additional text or images.
-
-    Useful for adding results after an operation completes.
-
-    Args:
-        text: Additional text to append (will be added on new line)
-        images: Additional images to add
-    """
-    global _current_history, _emit_callback
-
-    if _current_history is None or not _current_history.steps:
-        logger.debug("log_step_update called but no active step - ignoring")
+    """Update a specific tool call or the last one made in this execution context."""
+    handle = step if step is not None else _last_step.get()
+    context = _context.get()
+    if handle is None or handle._context is not context or context.closed or context.session.closed:
         return
 
-    last_step = _current_history.steps[-1]
-
-    if text:
-        last_step.text = f"{last_step.text}\n\n{text}"
-
-    if images is not None:
-        if not isinstance(images, list):
-            images = [images]
-        for img in images:
-            try:
-                last_step.images.append(_encode_image(img))
-            except Exception as e:
-                logger.warning(f"Failed to encode image: {e}")
-
-    # Re-emit the updated step
-    if _emit_callback is not None:
-        try:
-            _emit_callback(last_step)
-        except Exception as e:
-            logger.warning(f"Failed to emit updated step: {e}")
+    encoded = _encoded_images(images)
+    detail_update = _copy_details(details)
+    with context.lock:
+        if context.closed or context.session.closed or not 0 <= handle.step_index < len(context.history.steps):
+            return
+        stored = context.history.steps[handle.step_index]
+        if text:
+            stored.text = f"{stored.text}\n\n{text}"
+        stored.images.extend(encoded)
+        if status is not None:
+            stored.status = status
+        if detail_update:
+            stored.details = {**(stored.details or {}), **detail_update}
+        _emit_step(context, stored)
 
 
 def get_execution_summary_for_vlm(
@@ -396,7 +482,7 @@ def get_execution_summary_for_vlm(
     Returns:
         Markdown-formatted execution summary
     """
-    histories = _all_histories
+    histories = get_all_histories()
     if max_history_blocks is not None:
         histories = histories[-max_history_blocks:]
 
@@ -422,7 +508,7 @@ def get_execution_steps_with_images(
         List of step dicts with 'tool', 'description', 'images', 'num_images'
     """
     all_steps = []
-    for history in _all_histories:
+    for history in get_all_histories():
         all_steps.extend(history.get_steps_for_vlm(include_images=True))
 
     if max_steps is not None:

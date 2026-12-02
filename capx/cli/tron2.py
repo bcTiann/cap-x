@@ -31,6 +31,7 @@ from urllib.request import ProxyHandler, build_opener
 from capx.cli.tron2_episode import STATE_PREFIX
 from capx.cli.tron2_lifecycle import PreviewAttempt
 from capx.utils.experiment_paths import REPO_ROOT, experiments_root
+from capx.web.tool_attachments import WIRE_PREFIX, receive_attachment, recover_attachments
 
 
 A800_SCRIPTS = REPO_ROOT / "scripts" / "tron2"
@@ -320,6 +321,7 @@ def download(sim, remote, attempt):
             staging = Path(directory)
             with tarfile.open(fileobj=archive, mode="r:") as tar:
                 tar.extractall(staging, filter="data")
+            recover_attachments(staging, attempt)
             data = staging / "data"
             if data.is_dir():
                 # Rename complete artifacts so the dashboard reads only stable files.
@@ -445,6 +447,8 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
     ]
     if web_ui_preview:
         command.append("--web-ui-forward-only")
+        if preview is not None:
+            command.extend(["--web-ui-attempt-id", preview.recorder.ids["attemptId"]])
     if episode["tier"] == "M3":
         command.extend(["--vdm-model", vdm_model])
     if reuse_verified_vision:
@@ -464,17 +468,24 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
     interrupted = False
     count = 0
 
-    def consume(line, *, print_output=False):
+    def consume(line, *, print_output=False, tools_only=False):
         nonlocal count
-        if line.startswith(EVENT_PREFIX):
+        if line.startswith(WIRE_PREFIX) and web_ui_preview:
+            if not receive_attachment(attempt, line):
+                print("Could not receive a Web UI tool image.", file=sys.stderr, flush=True)
+        elif line.startswith(EVENT_PREFIX):
             try:
-                count = record_event(attempt, count, json.loads(line[len(EVENT_PREFIX):]), prefix,
-                                     recorder=preview.recorder if preview is not None else None)
+                event = json.loads(line[len(EVENT_PREFIX):])
+                if not tools_only or (
+                    isinstance(event, dict) and event.get("type") == "observation" and event.get("kind") == "tool.step"
+                ):
+                    count = record_event(attempt, count, event, prefix,
+                                         recorder=preview.recorder if preview is not None else None)
             except (OSError, KeyError, TypeError, ValueError):
                 if not web_ui_preview:
                     raise
                 print("Could not capture Web UI event.", file=sys.stderr, flush=True)
-        elif line.startswith(STATE_PREFIX) and web_ui_preview:
+        elif line.startswith(STATE_PREFIX) and web_ui_preview and not tools_only:
             state = line[len(STATE_PREFIX):].strip()
             if preview is not None and state in {"running", "finishing"}:
                 preview.transition(state)
@@ -499,9 +510,9 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
         process.stdin = None
         try:
             remaining, _ = process.communicate(timeout=12)
-            if not interrupted:
+            if not interrupted or preview is not None:
                 for line in remaining.decode("utf-8", errors="replace").splitlines():
-                    consume(line)
+                    consume(line, tools_only=interrupted)
         except subprocess.TimeoutExpired:
             stop_local(process)
         finally:
@@ -519,6 +530,8 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
                     else:
                         preview.finish("error", reason="download_failed")
                 raise
+            if preview is not None:
+                preview.recorder.recover_tool_steps(attempt / "dashboard-events.log")
             result = completed(attempt)
             if result:
                 update_episode(root, manifest, manifest_lock, episode, state="complete")

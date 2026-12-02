@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -140,6 +140,9 @@ class ExecutionStepEvent(WSEventBase):
     text: str  # Description text (supports markdown)
     images: list[str] = Field(default_factory=list)  # Base64 encoded images
     highlight: bool = False  # If True, display with highlighted color scheme
+    step_id: str | None = None
+    status: Literal["started", "succeeded", "rejected", "error"] | None = None
+    details: dict[str, Any] | None = None
 
 
 class VisualFeedbackEvent(WSEventBase):

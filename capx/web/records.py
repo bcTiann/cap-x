@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import logging
 from pathlib import Path
 import tempfile
 import time
 from typing import Any, Literal, TypedDict
+
+from capx.web.tool_attachments import attachment_url, store_tool_images
 
 VERSION = 1
 DIRECTORY = "web-v1"
@@ -55,6 +58,7 @@ class AttemptRecorder:
         self.started = time.monotonic()
         self.seq = 0
         self.last_frame = float("-inf")
+        self.tool_updates = set()
         now = datetime.now(timezone.utc).isoformat()
         self.started_at = now if state == "running" else None
         self.running_since = self.started if self.started_at else None
@@ -94,11 +98,47 @@ class AttemptRecorder:
             elif kind == "observation":
                 observed_kind = event.get("kind")
                 if observed_kind in ("execution.started", "execution.finished", "tool.step"):
-                    self.emit(observed_kind, **{k: v for k, v in event.items() if k not in {"type", "kind"}})
+                    fields = {k: v for k, v in event.items() if k not in {"type", "kind"}}
+                    if observed_kind == "tool.step":
+                        identifier = self.ids["attemptId"]
+                        # The archive can recover a sidecar after a disrupted transfer.
+                        names = store_tool_images(
+                            self.attempt, fields.get("images"), attempt_id=identifier, keep_missing=True,
+                        )
+                        fields["images"] = [attachment_url(identifier, name) for name in names]
+                    if observed_kind == "tool.step" and isinstance(fields.get("step_id"), str):
+                        snapshot = json.dumps(fields, sort_keys=True, allow_nan=False).encode()
+                        fingerprint = sha256(snapshot).digest()
+                        if fingerprint not in self.tool_updates:
+                            self.emit(observed_kind, **fields)
+                            self.tool_updates.add(fingerprint)
+                    else:
+                        self.emit(observed_kind, **fields)
             elif kind == "note":
                 self.emit("log.message", **{k: v for k, v in event.items() if k != "type"})
         except (OSError, ValueError, TypeError):
             logger.warning("Could not capture Web UI event", exc_info=True)
+
+    def recover_tool_steps(self, source: Path) -> None:
+        """Restore tool updates present in the supervisor log after transfer."""
+        prefix = "CAPX_EVENT\t"
+        try:
+            with source.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    if not line.startswith(prefix) or '"tool.step"' not in line[:128]:
+                        continue
+                    try:
+                        event = json.loads(line[len(prefix):])
+                    except ValueError:
+                        continue
+                    if (isinstance(event, dict) and event.get("type") == "observation"
+                            and event.get("kind") == "tool.step"
+                            and event.get("attempt_id") == self.ids["attemptId"]):
+                        self.capture(event)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("Could not recover tool steps from the supervisor log", exc_info=True)
 
     def _running_elapsed(self):
         if self.running_since is None:

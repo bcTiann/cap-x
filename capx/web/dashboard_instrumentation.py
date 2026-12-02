@@ -8,6 +8,8 @@ import threading
 import time
 import uuid
 
+from capx.web.tool_attachments import DIRECTORY as TOOL_ATTACHMENTS, store_tool_images
+
 
 def _decode_body(body):
     if isinstance(body, (bytes, bytearray)):
@@ -190,7 +192,8 @@ def _collect_qwen_stream(response, on_delta):
 
 
 @contextmanager
-def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, *, stream_qwen=False):
+def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, *, stream_qwen=False,
+                     attachment_root=None):
     """Supply the model transport and frame observer for one live evaluation."""
     import requests
     from PIL import Image
@@ -330,6 +333,9 @@ def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, 
     preview_thread.start()
     try:
         def observe(kind, **fields):
+            if kind == "tool.step" and attachment_root is not None:
+                names = store_tool_images(attachment_root, fields.get("images"))
+                fields["images"] = [f"{TOOL_ATTACHMENTS}/{name}" for name in names]
             emit(type="observation", kind=kind, **_redact(fields, sorted(secrets, key=len, reverse=True)))
 
         yield traced_post, capture_frame, observe

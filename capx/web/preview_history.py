@@ -14,6 +14,7 @@ from capx.web.dashboard import COMPONENT, manifest_episodes
 from capx.web.dashboard_history import artifact_history, local_asset, read_json, recorded_trials, trial_directory
 from capx.web.dashboard_instrumentation import _redact
 from capx.web.records import DIRECTORY, TERMINAL_STATES, VERSION
+from capx.web.tool_attachments import attachment_asset, attachment_name, attachment_url
 
 _TERMINAL = TERMINAL_STATES | {"superseded"}
 _MEDIA_SUFFIXES = {".jpg", ".jpeg", ".png", ".mp4"}
@@ -188,6 +189,8 @@ class HistoryAttempt:
     def asset(self, relative):
         if self.path is None:
             return None
+        if self.source != "standalone" and (name := attachment_name(relative)) is not None:
+            return attachment_asset(self.path, name)
         path = _asset_path(self.path, relative)
         if path is None or path.suffix.lower() not in _MEDIA_SUFFIXES:
             return None
@@ -228,6 +231,17 @@ class HistoryAttempt:
         return {"events": events, "next": events[-1]["seq"] if events else after}
 
     def _event(self, sequence, kind, data, *, timestamp=None, elapsed=None):
+        if kind == "tool.step" and isinstance(images := data.get("images"), list):
+            original_id = f"{self.run_id}:{self.trial_id}:{self.attempt_name}"
+            references = []
+            for image in images:
+                name = attachment_name(image, attempt_id=original_id)
+                if name is not None and self.asset(f"attachments/{name}") is not None:
+                    references.append(attachment_url(self.attempt_id, name))
+                elif isinstance(image, str) and not image.startswith(("/", "attachments/", "http")):
+                    # Old read-only recordings can still contain inline images.
+                    references.append(image)
+            data = {**data, "images": references}
         return {
             "version": VERSION, "attemptId": self.attempt_id, "batchId": self.batch_id, "trialId": self.trial_id,
             "seq": sequence, "timestamp": _timestamp(timestamp),

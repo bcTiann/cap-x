@@ -17,6 +17,7 @@ import time
 
 PREFIX = "CAPX_EVENT\t"
 STATE_PREFIX = "CAPX_ATTEMPT_STATE\t"
+_ATTEMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?::[A-Za-z0-9][A-Za-z0-9_-]{0,63}){2}")
 CODEX_VDM_MODEL = "openai/codex-cli-vdm"
 ACTION_LOG_MARKERS = ("[TRON2", "Code block", "budget_exhausted", "Traceback")
 GPU_POLL_INTERVAL_S = 2.0
@@ -32,11 +33,16 @@ def complete_lines(stream):
         yield line
 
 
-def forward(events, log, capture=None):
+def forward(events, log, capture=None, publish_attachments=None):
     for line in complete_lines(events):
-        if capture is not None and line.startswith(PREFIX):
+        if (capture is not None or publish_attachments is not None) and line.startswith(PREFIX):
             try:
-                capture(json.loads(line[len(PREFIX):]))
+                event = json.loads(line[len(PREFIX):])
+                if isinstance(event, dict):
+                    if publish_attachments is not None:
+                        publish_attachments(event)
+                    if capture is not None:
+                        capture(event)
             except json.JSONDecodeError:
                 print("Could not decode Web UI event.", file=sys.stderr, flush=True)
         print(line, end="", flush=True)
@@ -132,10 +138,25 @@ def terminate(process):
         process.wait()
 
 
+def tool_attachment_publisher(attempt):
+    from capx.web.tool_attachments import attachment_line, attachment_name
+
+    sent = set()
+
+    def publish(event):
+        images = event.get("images")
+        if event.get("kind") != "tool.step" or not isinstance(images, list):
+            return
+        for image in images:
+            if (name := attachment_name(image)) is not None and name not in sent:
+                if (line := attachment_line(attempt, name)) is not None:
+                    print(line, flush=True)
+                    sent.add(name)
+
+    return publish
+
+
 def standalone_preview(args):
-    # This module also runs by file path over SSH, without an installed package.
-    if not __package__:
-        sys.path.insert(0, str(args.repo))
     from capx.cli.tron2 import completed, record_event
     from capx.cli.tron2_lifecycle import PreviewAttempt
 
@@ -186,6 +207,9 @@ def run(args):
     failure_stage = "launch_failed"
     forward_only = getattr(args, "web_ui_forward_only", False)
     preview_enabled = args.web_ui_preview or forward_only
+    # The supervisor also runs by file path over SSH, without an installed package.
+    if preview_enabled and not __package__:
+        sys.path.insert(0, str(args.repo))
     check_client = time.sleep if args.web_ui_preview else check_connection
 
     def phase(state):
@@ -198,6 +222,7 @@ def run(args):
     try:
         if args.web_ui_preview:
             preview, capture, finish_preview = standalone_preview(args)
+        publish_attachments = tool_attachment_publisher(attempt) if forward_only else None
         needs_vdm_token = args.tier == "M3" and args.vdm_model == CODEX_VDM_MODEL
         vdm_token = read_vdm_token() if needs_vdm_token else None
         failure_stage = "gpu_unavailable"
@@ -225,6 +250,11 @@ def run(args):
         )
         if preview_enabled:
             env["CAPX_WEB_V1"] = "1"
+            identifier = preview.recorder.ids["attemptId"] if preview else getattr(args, "web_ui_attempt_id", None)
+            if identifier:
+                env["CAPX_WEB_ATTEMPT_ID"] = identifier
+            else:
+                env.pop("CAPX_WEB_ATTEMPT_ID", None)
         url = "http://127.0.0.1:{}/v1/chat/completions"
         command = [
             "bash", "scripts/run_tron2_route2.sh", str(args.vendor), str(args.fixture), str(output),
@@ -256,9 +286,9 @@ def run(args):
             while process.poll() is None:
                 if log is None and tabletop.is_file():
                     log = tabletop.open(encoding="utf-8", errors="replace")
-                forward(events, log, capture)
+                forward(events, log, capture, publish_attachments)
                 check_client(0.25)
-            forward(events, log, capture)
+            forward(events, log, capture, publish_attachments)
             status["exit_code"] = process.returncode
             if process.returncode:
                 status["reason"] = failure_stage
@@ -310,9 +340,12 @@ def main():
     preview.add_argument("--web-ui-preview", action="store_true",
                          help="Record this standalone attempt for the React UI preview.")
     preview.add_argument("--web-ui-forward-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--web-ui-attempt-id", help=argparse.SUPPRESS)
     parser.add_argument("--reuse-verified-vision", action="store_true")
     parser.add_argument("--wait-for-gpu", action="store_true", help="Wait for an idle GPU with --gpu auto.")
     args = parser.parse_args()
+    if args.web_ui_attempt_id and (not args.web_ui_forward_only or not _ATTEMPT_ID.fullmatch(args.web_ui_attempt_id)):
+        parser.error("A valid preview attempt ID requires --web-ui-forward-only.")
     if args.wait_for_gpu and args.gpu != "auto":
         parser.error("--wait-for-gpu requires --gpu auto.")
     if args.web_ui_preview:

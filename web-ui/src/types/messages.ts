@@ -93,6 +93,8 @@ export interface ImageAnalysisEvent extends WSEventBase {
   model_used?: string;
 }
 
+export type ExecutionStepStatus = 'started' | 'succeeded' | 'rejected' | 'error';
+
 export interface ExecutionStepEvent extends WSEventBase {
   type: 'execution_step';
   block_index: number;
@@ -101,6 +103,9 @@ export interface ExecutionStepEvent extends WSEventBase {
   text: string;
   images: string[];  // Base64 encoded images
   highlight?: boolean;  // If true, display with highlighted color scheme
+  step_id?: string | null;
+  status?: ExecutionStepStatus | null;
+  details?: Record<string, unknown> | null;
 }
 
 export interface UserPromptRequestEvent extends WSEventBase {
@@ -230,8 +235,11 @@ export type ChatMessageType =
 export interface ExecutionStepData {
   toolName: string;
   text: string;
-  images: string[];  // Base64 encoded images
+  images: string[];  // Same-origin attachments or live WebSocket images
   stepIndex: number;
+  stepId?: string | null;
+  status?: ExecutionStepStatus | null;
+  details?: Record<string, unknown> | null;
   highlight?: boolean;  // If true, display with highlighted color scheme
 }
 

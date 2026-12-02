@@ -14,6 +14,8 @@ from capx.integrations.tron2.grasp_feasibility import plan_left_tcp_motion
 from capx.integrations.tron2.left_motion import Tron2LeftMotionApi, _quat_wxyz_to_rotmat
 from capx.integrations.vision.sam3 import init_sam3
 
+from .tool_observation import observe_tool, record_feedback
+
 
 CAMERAS = ("robot0_robotview", "chest_d435")
 _CHEST_CAMERA = "chest_d435"
@@ -143,6 +145,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
             raise ValueError(f"SAM3 mask {mask.shape} and RGB image {rgb.shape[:2]} must align")
         return mask, float(best["score"])
 
+    @observe_tool
     def get_left_ee_pose(self) -> tuple[np.ndarray, np.ndarray]:
         """Return the left tool origin (TCP) position and WXYZ orientation in base_Link.
 
@@ -151,6 +154,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
         """
         return super().get_left_ee_pose()
 
+    @observe_tool
     def observe_object(self, object_name: str, cameras: tuple[str, ...] | str | None = None) -> dict[str, Any]:
         """Segment an object on synchronized metric RGB-D views and estimate visible 3D bounds.
 
@@ -198,7 +202,9 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
             report = {"camera": camera}
             reports.append(report)
             try:
-                mask, score = self._segment_best(view["images"]["rgb"], object_name)
+                rgb = view["images"]["rgb"]
+                record_feedback("rgb_capture", camera=camera, image=rgb)
+                mask, score = self._segment_best(rgb, object_name)
                 points = _masked_points_base(view, mask)
                 stats = _visible_bounds(points)
                 background = _masked_points_base(view, binary_dilation(mask, iterations=10) & ~mask)
@@ -219,6 +225,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
             "nearby_background_z_m": float(np.median(np.concatenate(background_z))) if background_z else None,
         }
 
+    @observe_tool
     def observe_wrist_object(self, object_name: str) -> dict[str, Any]:
         """Find a visible object in a fresh left-wrist RGB frame using SAM3.
 
@@ -236,6 +243,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
             snapshot = self._env._observation_data()
             view = self._env._get_camera_obs(_WRIST_CAMERA, data=snapshot)
             rgb = view["images"]["rgb"]
+            record_feedback("rgb_capture", camera=_WRIST_CAMERA, image=rgb)
             mask, score = self._segment_best(rgb, object_name)
             y, x = np.nonzero(mask)
             if not len(x):
@@ -253,6 +261,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
         }
 
     @staticmethod
+    @observe_tool
     def make_grasp_pose(
         contact_center_m: list[float] | np.ndarray,
         finger_direction: list[float] | np.ndarray,
@@ -297,6 +306,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
         quat_wxyz = quat_xyzw[[3, 0, 1, 2]]
         return tcp_xyz.tolist(), quat_wxyz.tolist()
 
+    @observe_tool
     def check_pose_left(
         self, pos: list[float] | np.ndarray, quat_wxyz: list[float] | np.ndarray | None = None,
     ) -> dict[str, bool | str | None]:
@@ -328,8 +338,10 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
         quat = quat / scale
         quat /= np.linalg.norm(quat)
         path, reason = plan_left_tcp_motion(self._env, target, _quat_wxyz_to_rotmat(quat))
+        record_feedback("tcp_plan", waypoint_count=len(path) if path is not None else 0)
         return {"plan_ok": path is not None, "reason": reason}
 
+    @observe_tool
     def goto_pose_left(
         self, pos: list[float] | np.ndarray, quat_wxyz: list[float] | np.ndarray | None = None,
         duration_sec: float = 2.0, *, stage: str = "free-motion",
@@ -351,10 +363,13 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
         """
         return super().goto_pose_left(pos, quat_wxyz, duration_sec=duration_sec, stage=stage)
 
+    @observe_tool
     def open_gripper_left(self) -> None:
         """Open the left parallel gripper fully."""
         self._env.set_gripper("left", 1.0)
+        record_feedback("gripper_command", side="left", opening_fraction=1.0)
 
+    @observe_tool
     def close_gripper_left(self) -> None:
         """Command closure and log the measured inner jaw gap in millimeters.
 
@@ -362,5 +377,7 @@ class Tron2RgbdNoCgnHighApi(Tron2LeftMotionApi):
         separately to confirm a grasp.
         """
         self._env.set_gripper("left", 0.0)
+        record_feedback("gripper_command", side="left", opening_fraction=0.0)
         aperture_mm = 1000.0 * _left_pad_aperture_m(self._env)
         print(f"[TRON2 RGB-D] LEFT_GRIPPER_APERTURE measured_aperture_mm={aperture_mm:.1f}")
+        record_feedback("gripper_measurement", measured_aperture_mm=aperture_mm)

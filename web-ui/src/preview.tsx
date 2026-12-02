@@ -4,6 +4,7 @@ import { CodeBlock } from './components/CodeBlock';
 import { ExecutionDetailDropdown } from './components/ExecutionDetailDropdown';
 import { ImageViewer } from './components/ImageViewer';
 import { ThinkingSection } from './components/ThinkingSection';
+import type { ExecutionStepStatus } from './types/messages';
 import './index.css';
 
 type Attempt = {
@@ -32,7 +33,11 @@ type EventPayloads = {
   'model.response': ModelData & {body: unknown; status?: string};
   'execution.started': {block_id: string; code: string};
   'execution.finished': {block_id: string; stdout?: string; stderr?: string; sandbox_rc?: number; error_type?: string};
-  'tool.step': {block_id: string; tool_name: string; step_index: number; text: string; images: string[]};
+  'tool.step': {
+    block_id: string; tool_name: string; step_index: number; step_id?: string;
+    status?: ExecutionStepStatus; details?: Record<string, unknown>; highlight?: boolean;
+    text: string; images: string[];
+  };
   'log.message': {text: string};
   'camera.frame': {sourceId: string; asset: string};
   'media.ready': {sourceId: string; asset: string; mediaType: 'video'};
@@ -190,6 +195,7 @@ function AttemptView({attempt, split, onSplit, width}: {
   const [failure, setFailure] = useState<Attempt['failure']>();
   const [eventsLoaded, setEventsLoaded] = useState(false);
   const id = attempt.attemptId;
+  const attachments = mediaURL(id, 'attachments/');
   const dragging = useRef(false);
   const terminal = terminalStates.has(attempt.state);
   const liveEvents = !terminal && attempt.active === true;
@@ -233,7 +239,7 @@ function AttemptView({attempt, split, onSplit, width}: {
   }, [id, liveEvents, terminal]);
   const {visible, streams, tools, outputs, frame, video} = useMemo(() => {
     const visible: WebEvent[] = [], streams = new Map<string, {content: string; reasoning: string; complete: boolean}>();
-    const tools = new Map<string, Map<number, EventPayloads['tool.step']>>();
+    const tools = new Map<string, Map<string | number, EventPayloads['tool.step']>>();
     const outputs = new Map<string, EventPayloads['execution.finished']>();
     let frame: Extract<WebEvent, {kind: 'camera.frame'}> | undefined, video: string | undefined;
     for (const e of events) {
@@ -247,7 +253,7 @@ function AttemptView({attempt, split, onSplit, width}: {
       } else if (e.kind === 'tool.step') {
         const key = e.data.block_id;
         const steps = tools.get(key) ?? new Map();
-        steps.set(e.data.step_index, e.data);
+        steps.set(e.data.step_id ?? e.data.step_index, e.data);
         tools.set(key, steps);
       } else if (e.kind === 'execution.finished') outputs.set(e.data.block_id, e.data);
       else if (e.kind === 'camera.frame') frame = e;
@@ -306,7 +312,11 @@ function AttemptView({attempt, split, onSplit, width}: {
             {output && <Raw label="Execution output" body={output}/>}
             <ExecutionDetailDropdown raw blockIndex={Number(block) - 1} isExecuting={!output && attempt.active && attempt.state === 'running'}
               steps={[...(tools.get(block)?.values() ?? [])].map(s => ({
-                toolName: s.tool_name, stepIndex: s.step_index, text: s.text, images: s.images,
+                toolName: s.tool_name, stepIndex: s.step_index, stepId: s.step_id, text: s.text,
+                highlight: s.highlight, status: s.status, details: s.details,
+                images: (s.images ?? []).filter(image =>
+                  image.startsWith(attachments) && /^[a-f0-9]{64}\.(jpg|png)$/.test(image.slice(attachments.length))
+                ),
               }))}/>
           </>}
           {e.kind === 'log.message' && <pre className={rawText}>{e.data.text}</pre>}

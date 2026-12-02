@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from contextvars import copy_context
 import gc
 import logging
 import os
@@ -50,7 +51,7 @@ from capx.web.models import (
     WSEventBase,
 )
 from capx.utils import execution_logger
-from capx.web.session_manager import Session, run_blocking_with_interrupt
+from capx.web.session_manager import Session
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +76,60 @@ class LaunchArgsCompat:
     visual_differencing_model_api_key: str | None
 
 
-async def run_trial_async(
+async def _run_execution_block(session, run_in_env_thread, block_index, execute, code, timeout):
+    loop = asyncio.get_running_loop()
+    steps: asyncio.Queue[ExecutionStepEvent | None] = asyncio.Queue()
+    accepting = True
+
+    def enqueue(event):
+        if accepting and not session.cancel_event.is_set():
+            steps.put_nowait(event)
+
+    def on_step(step: execution_logger.ExecutionStep) -> None:
+        event = ExecutionStepEvent(
+            session_id=session.session_id,
+            block_index=block_index,
+            step_index=step.step_index,
+            step_id=step.step_id,
+            tool_name=step.tool_name,
+            text=step.text,
+            images=step.images,
+            highlight=step.highlight,
+            status=step.status,
+            details=step.details,
+        )
+        loop.call_soon_threadsafe(enqueue, event)
+
+    async def forward_steps():
+        while (event := await steps.get()) is not None:
+            try:
+                await session.emit(event)
+            except Exception:
+                logger.warning("Could not deliver a tool step to the session", exc_info=True)
+
+    sender = asyncio.create_task(forward_steps())
+    try:
+        with execution_logger.execution_context(block_index, emit_callback=on_step):
+            context = copy_context()
+            return await asyncio.wait_for(
+                run_in_env_thread(context.run, execute, code), timeout=timeout,
+            )
+    except asyncio.CancelledError:
+        sender.cancel()
+        raise
+    finally:
+        accepting = False
+        steps.put_nowait(None)
+        await asyncio.gather(sender, return_exceptions=True)
+
+
+async def run_trial_async(session: Session, args: LaunchArgsCompat) -> TrialSummary | None:
+    """Run one interactive trial with isolated tool history."""
+    with execution_logger.execution_session(session.session_id):
+        return await _run_trial_async(session, args)
+
+
+async def _run_trial_async(
     session: Session,
     args: LaunchArgsCompat,
 ) -> TrialSummary | None:
@@ -101,9 +155,6 @@ async def run_trial_async(
         return session.cancel_event.is_set()
 
     try:
-        # Clear any previous execution histories at trial start
-        execution_logger.clear_all_histories()
-
         # Wait for WebSocket connection before proceeding
         # This ensures early events aren't lost
         logger.info(f"Waiting for WebSocket connection for session {session.session_id}")
@@ -445,86 +496,40 @@ async def run_trial_async(
 
             logger.info(f"Executing code block {code_block_idx}")
 
-            # Set up execution logger to capture detailed execution steps
-            # The emit callback sends events via WebSocket in real-time
-            step_counter = [0]  # Use list to allow mutation in closure
-
-            # Capture event loop BEFORE thread execution (critical!)
-            # The callback runs in a thread pool executor, so we need the main loop reference
-            exec_main_loop = asyncio.get_running_loop()
-
-            def emit_execution_step(step: execution_logger.ExecutionStep) -> None:
-                """Sync callback to emit execution steps during code execution."""
+            # Keep MuJoCo rendering on the same worker as the simulation step.
+            def _step_and_render(code):
+                session.execution_thread_id = threading.get_ident()
                 try:
-                    # Create and emit the event by scheduling in the captured main event loop
-                    event = ExecutionStepEvent(
-                        session_id=session.session_id,
-                        block_index=code_block_idx,
-                        step_index=step.step_index,
-                        tool_name=step.tool_name,
-                        text=step.text,
-                        images=step.images,
-                        highlight=step.highlight,
-                    )
-                    asyncio.run_coroutine_threadsafe(session.emit(event), exec_main_loop)
-                    step_counter[0] += 1
-                except Exception as e:
-                    logger.warning(f"Failed to emit execution step: {e}")
-
-            # Initialize execution logger for this code block
-            execution_logger.init_execution_context(
-                code_block_index=code_block_idx,
-                emit_callback=emit_execution_step,
-            )
-
-            try:
-                # Run step + render in the same thread to keep MuJoCo GL context.
-                # We capture the frame here because MuJoCo's osmesa GL context is
-                # thread-local — rendering must happen on the same thread as the
-                # simulation step.
-                def _step_and_render(code):
                     result = env.step(code)
                     try:
                         frame = env.render() if hasattr(env, "render") else None
                     except Exception:
                         frame = None
                     return result, frame
+                finally:
+                    session.execution_thread_id = None
 
-                def _step_render_with_interrupt(code):
-                    session.execution_thread_id = threading.get_ident()
-                    try:
-                        return _step_and_render(code)
-                    finally:
-                        session.execution_thread_id = None
-
-                exec_timeout = getattr(session, 'execution_timeout', 180)
+            exec_timeout = getattr(session, "execution_timeout", 180)
+            try:
+                (obs_next, reward, terminated, truncated, info_step), post_step_frame = await _run_execution_block(
+                    session, run_in_env_thread, code_block_idx, _step_and_render, code, exec_timeout,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(f"Code block {code_block_idx} timed out after {exec_timeout}s")
+                await emit(CodeExecutionResultEvent(
+                    session_id=session.session_id,
+                    block_index=code_block_idx,
+                    success=False,
+                    stdout="",
+                    stderr=f"Execution timed out after {exec_timeout} seconds. The code may be stuck in a loop or waiting for an unreachable target.",
+                    reward=0.0,
+                    task_completed=False,
+                ))
                 try:
-                    (obs_next, reward, terminated, truncated, info_step), post_step_frame = await asyncio.wait_for(
-                        run_in_env_thread(_step_render_with_interrupt, code),
-                        timeout=exec_timeout,
-                    )
-                except asyncio.TimeoutError:
-                    logger.warning(f"Code block {code_block_idx} timed out after {exec_timeout}s")
-                    await emit(CodeExecutionResultEvent(
-                        session_id=session.session_id,
-                        block_index=code_block_idx,
-                        success=False,
-                        stdout="",
-                        stderr=f"Execution timed out after {exec_timeout} seconds. The code may be stuck in a loop or waiting for an unreachable target.",
-                        reward=0.0,
-                        task_completed=False,
-                    ))
-                    # Reset env for next attempt
-                    try:
-                        obs, _ = await run_in_env_thread(lambda: env.reset())
-                    except Exception:
-                        pass
-                    break  # Exit code block loop, go to multi-turn decision
-            finally:
-                # Finalize execution logger and get history
-                exec_history = execution_logger.finalize_execution_context()
-                if exec_history and step_counter[0] > 0:
-                    logger.info(f"Code block {code_block_idx} had {len(exec_history.steps)} execution steps")
+                    obs, _ = await run_in_env_thread(lambda: env.reset())
+                except Exception:
+                    pass
+                break  # Exit code block loop, go to multi-turn decision
 
             # Check for cancellation after executing (might have been stopped during execution)
             if is_cancelled():

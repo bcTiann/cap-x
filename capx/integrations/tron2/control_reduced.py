@@ -22,6 +22,11 @@ from .grasp_feasibility import _LeftArmIK, _MAX_ORIENTATION_ERROR_RAD, _MAX_POSI
 from .grasp_quality import candidate_tcp_positions
 from .official_client import PROTOCOL_JOINT_NAMES, Tron2MotionRejection
 
+from .tool_observation import observe_tool, record_feedback
+
+
+_observed_bounding_box = observe_tool(get_oriented_bounding_box_from_3d_points)
+
 
 class Tron2ControlReducedApi(ApiBase):
     """Expose the individual operations needed to build a TRON2 program."""
@@ -37,7 +42,7 @@ class Tron2ControlReducedApi(ApiBase):
             "get_observation": self.get_observation,
             "segment_sam3_text_prompt": self.segment_sam3_text_prompt,
             "segment_sam3_point_prompt": self.segment_sam3_point_prompt,
-            "get_oriented_bounding_box_from_3d_points": get_oriented_bounding_box_from_3d_points,
+            "get_oriented_bounding_box_from_3d_points": _observed_bounding_box,
             "plan_grasp": self.plan_grasp,
             "grasp_to_tcp": self.grasp_to_tcp,
             "get_left_ee_pose": self.get_left_ee_pose,
@@ -47,6 +52,7 @@ class Tron2ControlReducedApi(ApiBase):
             "close_gripper": self.close_gripper,
         }
 
+    @observe_tool
     def get_observation(self, camera_name: str = "robot0_robotview") -> dict[str, Any]:
         """Capture a current RGB-D image and measured motor positions.
 
@@ -70,8 +76,10 @@ class Tron2ControlReducedApi(ApiBase):
         data = self._env._observation_data()
         camera = self._env._get_camera_obs(camera_name, data=data)
         camera["images"]["depth"] = camera["images"]["depth"][..., 0]
+        record_feedback("rgb_capture", camera=camera_name, image=camera["images"].get("rgb"))
         return {camera_name: camera, "robot_joint_pos": data.qpos[self._env._joint_qpos]}
 
+    @observe_tool(rejects=lambda detections: len(detections) == 0)
     def segment_sam3_text_prompt(self, rgb: np.ndarray, text_prompt: str) -> list[dict[str, Any]]:
         """Return SAM3 masks and confidence scores for a text prompt.
 
@@ -85,14 +93,18 @@ class Tron2ControlReducedApi(ApiBase):
         Example:
             >>> detections = segment_sam3_text_prompt(rgb, "blue mug")
         """
+        record_feedback("sam3_input", image=rgb)
         return self._segment_text(rgb, text_prompt=text_prompt)
 
+    @observe_tool(rejects=lambda detections: len(detections) == 0)
     def segment_sam3_point_prompt(
         self, rgb: np.ndarray, point_coords: tuple[float, float],
     ) -> list[dict[str, Any]]:
         """Return SAM3 masks and scores for an (x, y) pixel in an RGB image."""
+        record_feedback("sam3_input", image=rgb)
         return self._segment_point(rgb, point_coords)
 
+    @observe_tool(rejects=lambda result: len(result[0]) == 0)
     def plan_grasp(
         self, depth: np.ndarray, intrinsics: np.ndarray, segmentation: np.ndarray, *,
         num_viewpoints: int | None = None, max_angle_deg: float | None = None,
@@ -138,6 +150,7 @@ class Tron2ControlReducedApi(ApiBase):
         print(f"[TRON2] CGN_PROPOSALS count={len(scores)}")
         return grasps, scores
 
+    @observe_tool
     def grasp_to_tcp(
         self, grasp: np.ndarray, camera_to_base: np.ndarray, jaw_branch: int,
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -173,11 +186,13 @@ class Tron2ControlReducedApi(ApiBase):
             tcp_rotation = tcp_rotation @ _JAW_SYMMETRY
         return positions[jaw_branch], _rotmat_to_quat_wxyz(tcp_rotation)
 
+    @observe_tool
     def get_left_ee_pose(self) -> tuple[np.ndarray, np.ndarray]:
         """Read the measured left TCP position (meters) and WXYZ quaternion in base_Link."""
         pose = self._env.client.get_move_pose()
         return pose.left_pos.copy(), pose.left_quat.copy()
 
+    @observe_tool(rejects=lambda joints: joints is None)
     def solve_ik(
         self, position: np.ndarray, quaternion_wxyz: np.ndarray, seed_joints: np.ndarray | None = None,
     ) -> np.ndarray | None:
@@ -207,16 +222,20 @@ class Tron2ControlReducedApi(ApiBase):
         if not np.isfinite(seed).all():
             raise ValueError("IK seed joints must be finite")
         joints, position_error, orientation_error = ik.solve(target, rotation, seed)
+        record_feedback("ik_verification", position_error_mm=1000 * position_error,
+                        orientation_error_deg=np.degrees(orientation_error))
         if position_error > _MAX_POSITION_ERROR_M or orientation_error > _MAX_ORIENTATION_ERROR_RAD:
             print(f"[TRON2] IK_REJECTED target={target.tolist()} "
                   f"position_error_mm={1000 * position_error:.2f} "
                   f"orientation_error_deg={np.degrees(orientation_error):.2f}")
             return None
         if reason := ik.self_collision():
+            record_feedback("ik_rejection", reason=reason)
             print(f"[TRON2] IK_REJECTED target={target.tolist()} {reason}")
             return None
         return joints
 
+    @observe_tool
     def move_to_joints(self, joints: np.ndarray, duration_sec: float = 2.0) -> bool:
         """Send one seven-axis left-arm target in radians with official MoveJ.
 
@@ -239,17 +258,23 @@ class Tron2ControlReducedApi(ApiBase):
         errors = np.abs(target - measured)
         joint = int(np.argmax(errors))
         reached = sent and bool(errors[joint] <= 0.015)
+        record_feedback("joint_verification", dispatched=sent, reached=reached, measured_rad=measured,
+                        largest_error_joint=PROTOCOL_JOINT_NAMES[joint], largest_error_rad=errors[joint])
         print(f"[TRON2] MOVEJ_ENDPOINT joint={PROTOCOL_JOINT_NAMES[joint]} "
               f"max_error_rad={errors[joint]:.4f} reached={reached} measured_q_rad={measured.tolist()}")
         return reached
 
+    @observe_tool
     def open_gripper(self) -> None:
         """Open the left parallel gripper fully."""
         self._env.set_gripper("left", 1.0)
+        record_feedback("gripper_command", side="left", opening_fraction=1.0)
 
+    @observe_tool
     def close_gripper(self) -> None:
         """Close the left parallel gripper."""
         self._env.set_gripper("left", 0.0)
+        record_feedback("gripper_command", side="left", opening_fraction=0.0)
 
 
 class Tron2ControlReducedExamplelessApi(Tron2ControlReducedApi):

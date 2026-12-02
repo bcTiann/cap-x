@@ -27,7 +27,7 @@ from PIL import Image
 from capx.envs.configs.instantiate import instantiate
 from capx.envs.tasks.base import CodeExecutionEnvBase
 from capx.harness.settings import CameraLabels, DEFAULT_TRIAL_OPTIONS
-from capx.harness.telemetry import observe_block
+from capx.harness.telemetry import observe_block, trial_observation_scope
 
 from capx.llm.client import (
     VLM_MODELS,
@@ -681,6 +681,23 @@ def _run_single_trial(
     partial_artifacts: dict[str, Any] | None = None,
     *,
     timeout_seconds: int | None = None,
+) -> TrialSummary:
+    """Execute a single trial with a separate scope for opt-in observations."""
+    observer = config.get("trial_options", DEFAULT_TRIAL_OPTIONS).observer
+    with trial_observation_scope(observer):
+        return _execute_trial(env, trial, args, config, multi_turn_prompt, partial_artifacts,
+                              timeout_seconds=timeout_seconds)
+
+
+def _execute_trial(
+    env: CodeExecutionEnvBase,
+    trial: int,
+    args: LaunchArgs,
+    config: dict[str, Any],
+    multi_turn_prompt: str | None,
+    partial_artifacts: dict[str, Any] | None,
+    *,
+    timeout_seconds: int | None,
 ) -> TrialSummary:
     """Execute a single trial end-to-end.
 

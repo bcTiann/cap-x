@@ -56,11 +56,18 @@ function ImageGrid({ images, maxVisible = 4 }: { images: string[]; maxVisible?: 
   );
 }
 
+const statusLabels = {
+  started: 'Running',
+  succeeded: 'Succeeded',
+  rejected: 'Rejected',
+  error: 'Error',
+};
+
 function ExecutionStep({ step, raw }: { step: ExecutionStepData; raw?: boolean }) {
   const isHighlighted = step.highlight === true;
 
   return (
-    <div className={`border-l-2 pl-3 py-2 ${
+    <div data-step-id={step.stepId ?? undefined} data-tool-status={step.status ?? undefined} className={`border-l-2 pl-3 py-2 ${
       isHighlighted
         ? 'border-accent-light bg-accent-dark/10 rounded-r-md'
         : 'border-accent/30'
@@ -74,12 +81,19 @@ function ExecutionStep({ step, raw }: { step: ExecutionStepData; raw?: boolean }
           {step.toolName}
         </span>
         <span className="text-text-tertiary text-xs">Step {step.stepIndex + 1}</span>
+        {step.status && <span className="text-text-secondary text-xs">{statusLabels[step.status]}</span>}
       </div>
       <div className={`text-sm prose prose-sm max-w-none prose-invert ${
         isHighlighted ? 'text-accent-light' : 'text-text-secondary'
       }`}>
         {raw ? <pre className="whitespace-pre-wrap break-words">{step.text}</pre> : <ReactMarkdown>{step.text}</ReactMarkdown>}
       </div>
+      {step.details && Object.keys(step.details).length > 0 && (
+        <details className="mt-1 text-xs text-text-secondary">
+          <summary className="cursor-pointer">Inputs and results</summary>
+          <pre className="whitespace-pre-wrap break-words">{JSON.stringify(step.details, null, 2)}</pre>
+        </details>
+      )}
       {step.images.length > 0 && (
         <ImageGrid images={step.images} maxVisible={4} />
       )}
@@ -96,6 +110,7 @@ export function ExecutionDetailDropdown({ steps, blockIndex, isExecuting, raw }:
     <div className="mt-2 bg-surface-raised/50 rounded-md border border-surface-border overflow-hidden">
       <button
         onClick={() => setExpanded(!expanded)}
+        aria-expanded={expanded}
         className="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-surface-overlay transition-colors"
       >
         <div className="flex items-center gap-2">
@@ -120,8 +135,8 @@ export function ExecutionDetailDropdown({ steps, blockIndex, isExecuting, raw }:
 
       {expanded && (
         <div className="px-3 pb-3 pt-1 space-y-2">
-          {steps.map((step, idx) => (
-            <ExecutionStep key={step.stepIndex ?? idx} step={step} raw={raw} />
+          {steps.map(step => (
+            <ExecutionStep key={step.stepId ?? step.stepIndex} step={step} raw={raw} />
           ))}
         </div>
       )}

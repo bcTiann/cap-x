@@ -247,34 +247,24 @@ export function useTrialState(): UseTrialStateReturn {
             if (execIdx >= 0) {
               const msg = messages[execIdx];
               const existingSteps = msg.executionSteps || [];
-              // Check if this step already exists (update) or is new
-              const existingStepIdx = existingSteps.findIndex(
-                (s) => s.stepIndex === event.step_index
+              const existingStepIdx = existingSteps.findIndex((step) =>
+                event.step_id && step.stepId
+                  ? step.stepId === event.step_id
+                  : step.stepIndex === event.step_index
               );
-              let newSteps;
-              if (existingStepIdx >= 0) {
-                // Update existing step
-                newSteps = [...existingSteps];
-                newSteps[existingStepIdx] = {
-                  toolName: event.tool_name,
-                  text: event.text,
-                  images: event.images,
-                  stepIndex: event.step_index,
-                  highlight: event.highlight,
-                };
-              } else {
-                // Add new step
-                newSteps = [
-                  ...existingSteps,
-                  {
-                    toolName: event.tool_name,
-                    text: event.text,
-                    images: event.images,
-                    stepIndex: event.step_index,
-                    highlight: event.highlight,
-                  },
-                ];
-              }
+              const step = {
+                toolName: event.tool_name,
+                text: event.text,
+                images: event.images,
+                stepIndex: event.step_index,
+                stepId: event.step_id,
+                status: event.status,
+                details: event.details,
+                highlight: event.highlight,
+              };
+              const newSteps = [...existingSteps];
+              if (existingStepIdx >= 0) newSteps[existingStepIdx] = step;
+              else newSteps.push(step);
               messages[execIdx] = {
                 ...msg,
                 executionSteps: newSteps,
