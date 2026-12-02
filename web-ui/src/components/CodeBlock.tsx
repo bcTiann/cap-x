@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import hljs from 'highlight.js/lib/core';
 import python from 'highlight.js/lib/languages/python';
 // Custom syntax theme in index.css — no base theme import needed
@@ -11,34 +11,39 @@ interface CodeBlockProps {
   compact?: boolean;
   collapsible?: boolean;
   defaultCollapsed?: boolean;
+  locale?: 'en' | 'zh-CN';
 }
 
-export function CodeBlock({ code, language = 'python', compact = false, collapsible = false, defaultCollapsed = false }: CodeBlockProps) {
+export function CodeBlock({
+  code, language = 'python', compact = false, collapsible = false, defaultCollapsed = false, locale = 'en',
+}: CodeBlockProps) {
   const [isCollapsed, setIsCollapsed] = useState(defaultCollapsed);
-  const [copied, setCopied] = useState(false);
-  const [highlightedHtml, setHighlightedHtml] = useState<string>(() => {
-    if (!defaultCollapsed) {
-      return hljs.highlight(code, { language }).value;
-    }
-    return '';
-  });
-
-  useEffect(() => {
-    if (!isCollapsed) {
-      setHighlightedHtml(hljs.highlight(code, { language }).value);
-    }
+  const [copyResult, setCopyResult] = useState<{success: boolean} | null>(null);
+  const highlightedHtml = useMemo(() => {
+    if (isCollapsed || !hljs.getLanguage(language)) return undefined;
+    return hljs.highlight(code, { language }).value;
   }, [code, isCollapsed, language]);
+  const chinese = locale === 'zh-CN';
 
   const lines = code.split('\n');
   const lineCount = lines.length;
   const previewLines = 3;
   const previewCode = lines.slice(0, previewLines).join('\n');
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(code);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
+  useEffect(() => {
+    if (!copyResult) return;
+    const timeout = window.setTimeout(() => setCopyResult(null), 2000);
+    return () => window.clearTimeout(timeout);
+  }, [copyResult]);
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopyResult({success: true});
+    } catch {
+      setCopyResult({success: false});
+    }
+  }
 
   if (collapsible && isCollapsed) {
     return (
@@ -60,7 +65,7 @@ export function CodeBlock({ code, language = 'python', compact = false, collapsi
               <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
               </svg>
-              Expand
+              {chinese ? '展开' : 'Expand'}
             </span>
           </div>
           <div className="relative pt-8">
@@ -74,7 +79,7 @@ export function CodeBlock({ code, language = 'python', compact = false, collapsi
             </pre>
           </div>
           {lineCount > previewLines && (
-            <div className="px-4 pb-3 text-xs text-text-muted pl-12">... {lineCount - previewLines} more lines</div>
+            <div className="px-4 pb-3 text-xs text-text-muted pl-12">{chinese ? `还有 ${lineCount - previewLines} 行` : `... ${lineCount - previewLines} more lines`}</div>
           )}
         </div>
       </div>
@@ -92,9 +97,9 @@ export function CodeBlock({ code, language = 'python', compact = false, collapsi
         <button
           onClick={handleCopy}
           className="absolute top-2 right-2 z-10 p-1.5 rounded text-text-tertiary bg-transparent hover:text-accent hover:bg-surface-overlay transition-colors"
-          aria-label="Copy code"
+          aria-label={chinese ? '复制代码' : 'Copy code'}
         >
-          {copied ? (
+          {copyResult?.success ? (
             <svg className="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
             </svg>
@@ -104,9 +109,10 @@ export function CodeBlock({ code, language = 'python', compact = false, collapsi
             </svg>
           )}
         </button>
-        {copied && (
-          <span className="absolute top-10 right-2 z-20 text-[10px] text-emerald-400 bg-surface-overlay border border-surface-border rounded px-1.5 py-0.5 shadow-lg">
-            Copied!
+        {copyResult && (
+          <span role="status" className={'absolute top-10 right-2 z-20 text-[10px] bg-surface-overlay border border-surface-border rounded px-1.5 py-0.5 shadow-lg ' +
+            (copyResult.success ? 'text-emerald-400' : 'text-red-300')}>
+            {copyResult.success ? (chinese ? '已复制' : 'Copied!') : (chinese ? '复制失败' : 'Copy failed')}
           </span>
         )}
         <div className="relative pt-8">
@@ -116,10 +122,9 @@ export function CodeBlock({ code, language = 'python', compact = false, collapsi
             ))}
           </div>
           <pre className={`pl-12 pr-4 py-1 pb-3 overflow-x-auto ${compact ? 'text-xs' : 'text-sm'}`}>
-            <code
-              className={`language-${language} leading-5`}
-              dangerouslySetInnerHTML={{ __html: highlightedHtml }}
-            />
+            {highlightedHtml === undefined
+              ? <code className={`language-${language} leading-5`}>{code}</code>
+              : <code className={`language-${language} leading-5`} dangerouslySetInnerHTML={{ __html: highlightedHtml }}/>}
           </pre>
         </div>
         {collapsible && (
@@ -130,7 +135,7 @@ export function CodeBlock({ code, language = 'python', compact = false, collapsi
             <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 15l7-7 7 7" />
             </svg>
-            Collapse
+            {chinese ? '收起' : 'Collapse'}
           </button>
         )}
       </div>

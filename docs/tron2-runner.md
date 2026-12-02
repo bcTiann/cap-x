@@ -26,7 +26,7 @@ python3 -m capx.cli.tron2 --site-config ~/Cap-X-experiments/tron2.toml \
 
 默认按种子串行运行，`--workers 2` 最多并行两个仿真试次。显式指定 `--workers` 时，暂时拿不到卡的试次会等待空闲卡。所有试次共用一个 A800 服务，模型请求逐条处理。用 `--sim-gpu` 或 `--sim-gpus` 可以指定仿真卡。
 
-看板默认在 [http://127.0.0.1:8120/](http://127.0.0.1:8120/) 显示模型请求、回复、相机画面、动作反馈和录像。运行期间保持 Mac 唤醒和 SSH 连接。可以用 `--dashboard-port` 选择端口。
+新版批次看板默认在 [http://127.0.0.1:8120/](http://127.0.0.1:8120/)。启动器默认记录模型请求、回复、工具步骤、相机和录像，并打印定位到每次尝试的链接。用 `--dashboard-port` 选择端口，链接会沿用该端口。看板进程和评测独立，浏览器可随时关掉，服务重启后可继续查看同一尝试。评测期间保持 Mac 启动器和 SSH 连接运行。
 
 `Ctrl+C` 停止当前运行的试次。继续同一批次时，使用原批次号。
 
@@ -41,10 +41,30 @@ python3 -m capx.cli.tron2 --site-config ~/Cap-X-experiments/tron2.toml \
 
 Mac 上默认写入仓库同级的 `Cap-X-experiments/tron2_dashboard_runs/`。可以通过 `CAPX_EXPERIMENTS` 配置本机实验根目录，或通过 `--runs-dir` 直接指定看板批次目录。Linux 仿真机写入机器配置中的 `sim_runs`，包括下载回 Mac 所需的录像和日志。
 
-单独打开看板时，用相同的批次目录。
+从源码首次使用时先构建前端。单独启动看板时，使用与启动器相同的批次目录。
 
 ```bash
-python3 -m capx.web.dashboard --runs-dir ~/Cap-X-experiments/tron2_dashboard_runs --port 8120
+npm --prefix web-ui ci
+npm --prefix web-ui run build
+python3 -m capx.web.dashboard --runs-dir ~/Cap-X-experiments/tron2_dashboard_runs
+```
+
+打包 wheel 时，先运行上述前端构建，再运行 `uv build --wheel`。两个正式页面和显式回退所需的静态资源都会一起打包。
+
+`GET /health` 返回协议和解析后的绝对批次目录。启动器用它判断当前端口上的服务是否可复用。如果根目录不同或端口已有其他服务，可以用 `--dashboard-port` 指定空闲端口。新版支持从旧 `?run=` 链接打开试次，也可以直接使用 `?attempt=` 链接定位一次具体重试。使用 `--archive-root` 可另外挂入只读历史目录。
+
+需要回退时，先停止该端口对应的看板进程，再用显式参数启动旧版。再次切换回新版时，停止旧版并用上面的正式命令恢复。两次操作都使用同一批次目录。要同时打开旧版，可指定独立端口，例如 `--port 8122`。
+
+```bash
+python3 -m capx.web.dashboard --legacy --runs-dir ~/Cap-X-experiments/tron2_dashboard_runs
+```
+
+从启动器选用旧版时传 `--legacy-dashboard`。评测记录默认继续写入。需要对照结构化采集开启和关闭的行为时，使用 `--no-dashboard-recording`，录像和基础评测产物仍会保存。
+
+单试次交互使用另一条入口，由 `--web-ui` 启动的服务默认监听 8200。
+
+```bash
+python -m capx.envs.launch --config-path /path/to/profile.yaml --web-ui True
 ```
 
 看板也能打开共享 Harness 的 Franka 结果目录，或 Route 2 单独生成的 CGN 评测目录。传入包含 `summaries.txt` 或 `results.json` 的目录。

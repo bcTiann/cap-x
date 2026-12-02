@@ -37,6 +37,8 @@ class FrankaLiberoEnv(BaseEnv):
     This environment wraps LIBERO's Franka environment.
     """
 
+    supports_viser = True
+
     def __init__(
         self,
         suite_name: str,

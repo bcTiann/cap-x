@@ -254,6 +254,7 @@ def _evaluate(
     from capx.envs.launch import LaunchArgs
     from capx.harness.runner import _start_api_servers, _stop_api_servers
     from capx.harness.settings import CameraLabels, TrialOptions
+    from capx.harness.telemetry import observe_model_request, observe_phase
     from capx.integrations.tron2.left_motion import get_left_motion_backend
     from capx.llm.client import ModelRequestOptions, is_openrouter_model
     from capx.utils.launch_utils import _load_config
@@ -288,13 +289,16 @@ def _evaluate(
     if privileged != (cli.tier == "S1"):
         raise ValueError(f"The {cli.tier} config has an unexpected privileged-observation setting")
 
-    post = capture_frame = None
+    post = capture_frame = observe = None
+    record_tools = os.getenv("CAPX_WEB_V1") == "1"
     if cli.dashboard_events is not None:
         from capx.web.dashboard_instrumentation import trace_evaluation
 
         stream = resources.enter_context(cli.dashboard_events.open("a", encoding="utf-8", buffering=1))
-        post, capture_frame = resources.enter_context(trace_evaluation(
+        post, capture_frame, observe = resources.enter_context(trace_evaluation(
             model_url, vdm_url, vdm_model, (coding_api_key, vdm_api_key), stream, stream_qwen=use_rgbd,
+            attachment_root=cli.dashboard_events.parent if record_tools else None,
+            structured_rounds=record_tools,
         ))
 
     cameras = console_feedback = None
@@ -327,6 +331,7 @@ def _evaluate(
         timeout_seconds=cli.trial_timeout, max_code_blocks=cli.max_code_blocks or 11,
         coding_request=coding_request, visual_request=visual_request, cameras=cameras,
         console_feedback=console_feedback,
+        observer=observe if record_tools else None,
     )
     config["trial_options"] = options
     cli.output_dir.mkdir()
@@ -382,13 +387,15 @@ def _evaluate(
         _wait_for_controller(env, cli.route2_startup_dir)
         try:
             if visual_feedback:
-                _check_vision_endpoint(launch.model, launch.server_url, coding_api_key, cli.model_is_vlm,
-                                       reuse_verified=cli.reuse_verified_vision, post=post)
+                with observe_phase(None, "preflight"), observe_model_request("vision_probe", role="coding"):
+                    _check_vision_endpoint(launch.model, launch.server_url, coding_api_key, cli.model_is_vlm,
+                                           reuse_verified=cli.reuse_verified_vision, post=post)
                 report["verified_vision_endpoints"].append("coding")
             if vdm_model:
-                _check_vision_endpoint(vdm_model, launch.visual_differencing_model_server_url, vdm_api_key,
-                                       cli.vdm_model_is_vlm or (vdm_model == cli.model and cli.model_is_vlm),
-                                       reuse_verified=cli.reuse_verified_vision, post=post)
+                with observe_phase(None, "preflight"), observe_model_request("vision_probe", role="visual_differencing"):
+                    _check_vision_endpoint(vdm_model, launch.visual_differencing_model_server_url, vdm_api_key,
+                                           cli.vdm_model_is_vlm or (vdm_model == cli.model and cli.model_is_vlm),
+                                           reuse_verified=cli.reuse_verified_vision, post=post)
                 report["verified_vision_endpoints"].append("visual_differencing")
         except Exception as exc:
             report["vision_probe_error"] = str(exc)

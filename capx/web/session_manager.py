@@ -1,319 +1,323 @@
-"""Session manager for tracking active trial sessions."""
+"""Keep one official interactive trial and replay its events to connected tabs."""
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import ctypes
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
 import logging
 import threading
+from typing import TYPE_CHECKING, Any, Callable
 import uuid
-from dataclasses import dataclass, field
-from datetime import datetime
-from typing import TYPE_CHECKING, Any, Callable, Awaitable
 
 from fastapi import WebSocket
 
-from capx.web.models import SessionState, WSEventBase
+from capx.web.models import SessionState, StateUpdateEvent, WSEventBase
 
 if TYPE_CHECKING:
-    from capx.web.async_trial_runner import TrialContext
+    from capx.web.session_services import SessionServices
 
 logger = logging.getLogger(__name__)
+RECENT_SESSION_LIMIT = 8
+_ACTIVE = {SessionState.LOADING_CONFIG, SessionState.RUNNING, SessionState.AWAITING_USER_INPUT, SessionState.STOPPING}
+_TERMINAL = {SessionState.COMPLETE, SessionState.ERROR, SessionState.STOPPED}
+
+
+class ExecutionInterrupted(BaseException):
+    """Interrupt an owned execution without stopping the asyncio event loop."""
+
+
+def _now():
+    return datetime.now(timezone.utc)
 
 
 async def run_blocking_with_interrupt(
-    session: "Session",
-    func: Callable[..., Any],
-    *args: Any,
-    **kwargs: Any,
+    session: Session, func: Callable[..., Any], *args: Any, **kwargs: Any,
 ) -> Any:
-    """Run a blocking function in a thread while tracking the thread ID for interruption.
-
-    This allows the stop_session method to interrupt long-running code execution.
-    """
+    """Run a blocking call that can receive the existing Python STOP interrupt."""
     def wrapper():
-        # Store the current thread ID so it can be interrupted
-        session.execution_thread_id = threading.get_ident()
-        try:
+        with session.execution_worker():
             return func(*args, **kwargs)
-        finally:
-            session.execution_thread_id = None
 
     return await asyncio.to_thread(wrapper)
 
 
-def _raise_exception_in_thread(thread_id: int, exception_type: type) -> bool:
-    """Raise an exception in another thread.
-
-    This is a safety mechanism to interrupt code execution.
-    Returns True if successful, False otherwise.
-    """
+def _raise_exception_in_thread(thread_id: int, exception_type: type[BaseException]) -> bool:
+    """Request an interrupt in a still-owned execution thread."""
     try:
-        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
-            ctypes.c_ulong(thread_id),
-            ctypes.py_object(exception_type)
+        count = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(thread_id), ctypes.py_object(exception_type),
         )
-        if res == 0:
-            logger.warning(f"Thread {thread_id} not found")
-            return False
-        elif res > 1:
-            # If more than one thread was affected, reset
+        if count > 1:
             ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread_id), None)
-            logger.error(f"Multiple threads affected when interrupting {thread_id}")
-            return False
-        return True
-    except Exception as e:
-        logger.error(f"Failed to raise exception in thread: {e}")
+            logger.error("More than one thread matched a trial interrupt")
+        return count == 1
+    except Exception:
+        logger.exception("Could not interrupt the trial execution thread")
         return False
 
 
 @dataclass
 class Session:
-    """Represents an active trial session."""
+    """One trial, with an in-memory journal shared by independent clients."""
 
     session_id: str
     state: SessionState = SessionState.IDLE
     config_path: str | None = None
     config: dict[str, Any] = field(default_factory=dict)
     env_factory: dict[str, Any] | None = None
-
-    # Settings that can be changed during a trial
+    api_servers: list[dict[str, Any]] = field(default_factory=list)
+    services: SessionServices | None = None
+    settings: dict[str, Any] = field(default_factory=dict)
     await_user_input_each_turn: bool = False
-    execution_timeout: int = 180  # seconds per code block
+    execution_timeout: int = 180
+    termination_reason: str | None = None
+    visualization_mode: str | None = None
+    viser_port: int | None = None
 
-    # Event history for replay on reconnect
     event_history: list[str] = field(default_factory=list)
+    _event_ready: asyncio.Condition = field(default_factory=asyncio.Condition, repr=False)
+    _connections: dict[WebSocket, asyncio.Task] = field(default_factory=dict, repr=False)
+    _camera_placeholder: tuple[int, str] | None = field(default=None, repr=False)
 
-    # Async coordination
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     user_injection_queue: asyncio.Queue[str] = field(default_factory=asyncio.Queue)
-
-    # Running task reference
     task: asyncio.Task | None = None
-
-    # Environment reference for forced shutdown
     env: Any = None
-
-    # Thread tracking for interruption
     execution_thread_id: int | None = None
+    _execution_lock: Any = field(default_factory=threading.Lock, repr=False)
 
-    # Connected WebSocket clients
-    websockets: list[WebSocket] = field(default_factory=list)
-
-    # Execution state
     current_block_index: int = 0
     total_code_blocks: int = 0
     num_regenerations: int = 0
-
-    # Timestamps
-    created_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=_now)
     started_at: datetime | None = None
     completed_at: datetime | None = None
 
+    @property
+    def websockets(self):
+        return list(self._connections)
+
+    def has_work(self) -> bool:
+        return self.state in _ACTIVE or (self.task is not None and not self.task.done())
+
     async def emit(self, event: WSEventBase) -> None:
-        """Broadcast event to all connected WebSocket clients and store for replay."""
-        message = event.model_dump_json()
-        # Store for replay on reconnect (skip high-frequency streaming deltas)
-        if event.type != "model_streaming_delta":
-            self.event_history.append(message)
-        disconnected = []
+        """Append once, before any connection attempts network delivery."""
+        async with self._event_ready:
+            payload = event.model_dump(mode="json")
+            payload["seq"] = len(self.event_history)
+            if event.type == "camera_frame" and payload.get("image_base64"):
+                if self._camera_placeholder is not None:
+                    old_index, old_event = self._camera_placeholder
+                    self.event_history[old_index] = old_event
+                # Preserve the sequence and timestamp without retaining every image for replay.
+                placeholder = {**payload, "image_base64": None, "status": "superseded"}
+                self._camera_placeholder = (payload["seq"], json.dumps(placeholder, separators=(",", ":")))
+            self.event_history.append(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+            self._event_ready.notify_all()
 
-        for ws in self.websockets:
+    async def set_state(self, state: SessionState) -> None:
+        self.state = state
+        if state == SessionState.RUNNING and self.started_at is None:
+            self.started_at = _now()
+        if state in _TERMINAL:
+            self.completed_at = _now()
+        await self.emit(StateUpdateEvent(session_id=self.session_id, state=state,
+                                         settings=self.settings or None))
+
+    async def attach(self, websocket: WebSocket, after: int = -1) -> None:
+        """Replay after a cursor, then deliver new events on the same connection."""
+        if websocket in self._connections:
+            return
+        first = max(0, min(after + 1, len(self.event_history)))
+        self._connections[websocket] = asyncio.create_task(self._send_events(websocket, first))
+
+    async def _send_events(self, websocket: WebSocket, index: int) -> None:
+        try:
+            while True:
+                async with self._event_ready:
+                    await self._event_ready.wait_for(lambda: index < len(self.event_history))
+                    message = self.event_history[index]
+                    index += 1
+                await websocket.send_text(message)
+        except Exception:
+            logger.debug("Trial WebSocket closed during delivery", exc_info=True)
             try:
-                await ws.send_text(message)
-            except Exception as e:
-                logger.warning(f"Failed to send to WebSocket: {e}")
-                disconnected.append(ws)
+                await websocket.close()
+            except Exception:
+                pass
+        finally:
+            if self._connections.get(websocket) is asyncio.current_task():
+                self._connections.pop(websocket, None)
 
-        # Clean up disconnected clients
-        for ws in disconnected:
-            self.websockets.remove(ws)
+    async def detach(self, websocket: WebSocket) -> None:
+        if (sender := self._connections.pop(websocket, None)) is not None:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
 
-    def reset(self) -> None:
-        """Reset session state for a new trial."""
-        self.state = SessionState.IDLE
-        self.cancel_event = asyncio.Event()
-        self.user_injection_queue = asyncio.Queue()
-        self.event_history = []
-        self.task = None
-        self.env = None
-        self.execution_thread_id = None
-        self.current_block_index = 0
-        self.total_code_blocks = 0
-        self.num_regenerations = 0
-        self.started_at = None
-        self.completed_at = None
+    async def close_connections(self) -> None:
+        for websocket in self.websockets:
+            await self.detach(websocket)
+            try:
+                await websocket.close(code=1001)
+            except Exception:
+                pass
+
+    @contextmanager
+    def execution_worker(self):
+        """Record thread ownership across a single invocation, including its cleanup."""
+        worker = threading.get_ident()
+        with self._execution_lock:
+            if self.cancel_event.is_set():
+                raise ExecutionInterrupted
+            self.execution_thread_id = worker
+        try:
+            yield
+        finally:
+            with self._execution_lock:
+                if self.execution_thread_id == worker:
+                    self.execution_thread_id = None
+
+    def interrupt_execution(self) -> bool:
+        with self._execution_lock:
+            thread_id = self.execution_thread_id
+            if thread_id is None or not _raise_exception_in_thread(thread_id, ExecutionInterrupted):
+                return False
+            self.execution_thread_id = None
+            return True
 
 
 class SessionManager:
-    """Manages all active trial sessions.
-
-    Only one session can be active at a time. Creating a new session
-    will automatically stop and clean up any existing sessions.
-    """
+    """Claim a single running trial while retaining recent results for reconnect."""
 
     def __init__(self):
         self._sessions: dict[str, Session] = {}
         self._lock = asyncio.Lock()
 
-    async def create_session(self) -> Session:
-        """Create a new session, stopping any existing sessions first."""
+    async def claim_start(self, expected_session_id: str | None = None, *, auto_start: bool = False) -> tuple[Session, bool]:
         async with self._lock:
-            # Stop and clean up ALL existing sessions first
-            for session_id in list(self._sessions.keys()):
-                await self._cleanup_session_unlocked(session_id)
+            self._prune()
+            if (active := self.get_active_session()) is not None:
+                return active, False
+            recent = self.get_recoverable_session()
+            if recent is not None and (auto_start or expected_session_id != recent.session_id):
+                return recent, False
 
-            session_id = str(uuid.uuid4())
-            session = Session(session_id=session_id)
-            self._sessions[session_id] = session
-            logger.info(f"Created session: {session_id}")
-            return session
+            session = Session(session_id=str(uuid.uuid4()))
+            self._sessions[session.session_id] = session
+            await session.set_state(SessionState.LOADING_CONFIG)
+            return session, True
 
-    async def _cleanup_session_unlocked(self, session_id: str) -> None:
-        """Clean up a session (must be called with lock held)."""
-        if session_id not in self._sessions:
-            return
-
-        session = self._sessions[session_id]
-        logger.info(f"Cleaning up session: {session_id}")
-
-        # Cancel any running task
-        if session.task and not session.task.done():
-            session.cancel_event.set()
-            session.task.cancel()
-            try:
-                await asyncio.wait_for(session.task, timeout=2.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
-
-        # Close all WebSocket connections
-        for ws in session.websockets:
-            try:
-                await ws.close(code=4001, reason="Session replaced")
-            except Exception:
-                pass
-
-        del self._sessions[session_id]
-        logger.info(f"Session cleaned up: {session_id}")
+    async def create_session(self) -> Session:
+        """Return the shared initial session for older callers."""
+        session, _ = await self.claim_start()
+        return session
 
     async def get_session(self, session_id: str) -> Session | None:
-        """Get a session by ID."""
         return self._sessions.get(session_id)
 
-    async def remove_session(self, session_id: str) -> None:
-        """Remove a session."""
-        async with self._lock:
-            await self._cleanup_session_unlocked(session_id)
+    async def _request_stop(self, session: Session) -> bool:
+        if session.state == SessionState.STOPPING:
+            return True
+        if not session.has_work():
+            return False
+
+        session.cancel_event.set()
+        task = session.task
+        if task is None or task.done():
+            await session.set_state(SessionState.STOPPED)
+            return True
+
+        await session.set_state(SessionState.STOPPING)
+        session.interrupt_execution()
+        task.cancel()
+        return True
 
     async def stop_session(self, session_id: str) -> bool:
-        """Stop a running session immediately.
-
-        This is a safety-critical operation that should interrupt code execution
-        as quickly as possible.
-        """
-        session = await self.get_session(session_id)
-        if not session:
+        session = self._sessions.get(session_id)
+        if session is None or not await self._request_stop(session):
             return False
+        if session.task is not None:
+            await asyncio.wait({session.task}, timeout=2)
+            if session.task.done() and session.state == SessionState.STOPPING:
+                await session.set_state(SessionState.STOPPED)
+        return True
 
-        if session.task and not session.task.done():
-            logger.info(f"STOPPING session (safety interrupt): {session_id}")
-            session.cancel_event.set()
+    async def remove_session(self, session_id: str) -> None:
+        if (session := self._sessions.get(session_id)) is None:
+            return
+        await self.stop_session(session_id)
+        if session.has_work():
+            return
+        async with self._lock:
+            self._sessions.pop(session_id, None)
+        await session.close_connections()
 
-            # Interrupt the execution thread if code is running
-            if session.execution_thread_id is not None:
-                logger.info(f"Interrupting execution thread {session.execution_thread_id}")
-                if _raise_exception_in_thread(session.execution_thread_id, KeyboardInterrupt):
-                    logger.info("Thread interrupt sent successfully")
-                else:
-                    logger.warning("Thread interrupt failed")
-
-            # Try to close the environment immediately to interrupt any running code
-            if session.env is not None:
-                try:
-                    logger.info(f"Attempting to close environment for session {session_id}")
-                    if hasattr(session.env, 'close'):
-                        session.env.close()
-                    elif hasattr(session.env, 'shutdown'):
-                        session.env.shutdown()
-                except Exception as e:
-                    logger.warning(f"Error closing environment: {e}")
-
-            # Cancel the task immediately (don't wait for graceful shutdown)
-            session.task.cancel()
-            try:
-                await asyncio.wait_for(session.task, timeout=2.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
-
-            session.state = SessionState.IDLE
-            session.env = None  # Clear env reference
-            session.execution_thread_id = None  # Clear thread reference
-            logger.info(f"Session {session_id} stopped")
-            return True
-
-        return False
+    async def shutdown(self) -> None:
+        sessions = tuple(self._sessions.values())
+        for session in sessions:
+            await self._request_stop(session)
+        tasks = [session.task for session in sessions if session.task is not None and not session.task.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for session in sessions:
+            if session.state == SessionState.STOPPING:
+                await session.set_state(SessionState.STOPPED)
+            await session.close_connections()
 
     async def inject_prompt(self, session_id: str, text: str) -> bool:
-        """Inject user prompt text into a session."""
-        session = await self.get_session(session_id)
-        if not session:
+        session = self._sessions.get(session_id)
+        if (session is None or session.state != SessionState.AWAITING_USER_INPUT
+                or not session.user_injection_queue.empty()):
             return False
+        session.user_injection_queue.put_nowait(text)
+        return True
 
-        if session.state == SessionState.AWAITING_USER_INPUT:
-            await session.user_injection_queue.put(text)
-            logger.info(f"Injected prompt into session {session_id}: {text[:50]}...")
-            return True
+    async def resume_session(self, session_id: str) -> bool:
+        return await self.inject_prompt(session_id, "")
 
-        return False
+    async def set_await_user_input(self, session_id: str, enabled: bool) -> bool:
+        session = self._sessions.get(session_id)
+        if session is None or not session.has_work():
+            return False
+        session.await_user_input_each_turn = enabled
+        session.settings["await_user_input_each_turn"] = enabled
+        if not enabled:
+            await self.resume_session(session_id)
+        await session.emit(StateUpdateEvent(session_id=session_id, state=session.state, settings=session.settings))
+        return True
 
     def list_sessions(self) -> list[dict[str, Any]]:
-        """List all sessions with their status."""
+        self._prune()
         return [
             {
-                "session_id": s.session_id,
-                "state": s.state.value,
-                "config_path": s.config_path,
-                "created_at": s.created_at.isoformat(),
+                "session_id": s.session_id, "state": s.state.value,
+                "config_path": s.config_path, "created_at": s.created_at.isoformat(),
             }
             for s in self._sessions.values()
         ]
 
     def get_active_session(self) -> Session | None:
-        """Get the currently active session (if any).
+        return next((session for session in self._sessions.values() if session.has_work()), None)
 
-        Since only one session is allowed at a time, this returns
-        the single session if it exists and is still running.
-        """
-        for session in self._sessions.values():
-            if session.state in (SessionState.RUNNING, SessionState.AWAITING_USER_INPUT, SessionState.LOADING_CONFIG):
-                return session
-        return None
+    def get_recoverable_session(self) -> Session | None:
+        return self.get_active_session() or next(reversed(self._sessions.values()), None)
+
+    def _prune(self) -> None:
+        terminal = [session for session in self._sessions.values() if not session.has_work()]
+        for session in terminal[:-RECENT_SESSION_LIMIT]:
+            if not session.websockets:
+                self._sessions.pop(session.session_id, None)
 
     async def on_websocket_disconnect(self, session_id: str) -> None:
-        """Handle WebSocket disconnection.
-
-        If the session has no more connected WebSockets and is still running,
-        we'll keep it alive briefly in case of reconnection. If it's complete
-        or errored, clean it up.
-        """
-        session = await self.get_session(session_id)
-        if not session:
-            return
-
-        # If session is complete/error and no WebSockets, clean up
-        if session.state in (SessionState.COMPLETE, SessionState.ERROR, SessionState.IDLE):
-            if not session.websockets:
-                logger.info(f"Session {session_id} has no connections and is {session.state}, cleaning up")
-                await self.remove_session(session_id)
+        self._prune()
 
 
-# Global singleton
-_manager: SessionManager | None = None
+_session_manager = SessionManager()
 
 
 def get_session_manager() -> SessionManager:
-    """Get the global session manager instance."""
-    global _manager
-    if _manager is None:
-        _manager = SessionManager()
-    return _manager
+    return _session_manager

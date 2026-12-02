@@ -101,6 +101,10 @@ class FrankaRealLowLevel(BaseEnv):
 
     """
 
+    supports_viser = True
+    # This hardware adapter owns a process-wide network server on a fixed port.
+    reuse_interactive_instance = True
+
     def __init__(
         self,
         seed: int | None = None,

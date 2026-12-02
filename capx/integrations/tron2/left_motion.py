@@ -13,6 +13,7 @@ from capx.integrations.base_api import ApiBase
 
 from .grasp_feasibility import cgn_approach_waypoints, plan_left_tcp_motion
 from .servoj import move_left_servoj_path
+from .tool_observation import observe_tool, record_feedback
 
 
 class Tron2ServoJContactStop(RuntimeError):
@@ -38,6 +39,7 @@ class Tron2LeftMotionApi(ApiBase):
 
     _motion_log_name = "TRON2"
 
+    @observe_tool
     def get_left_ee_pose(self) -> tuple[np.ndarray, np.ndarray]:
         """Get the pose of the left gripper's fixed tool origin (TCP) in base_Link.
 
@@ -55,6 +57,9 @@ class Tron2LeftMotionApi(ApiBase):
         print(f"[{self._motion_log_name}] {stage} measured TCP error {distance * 1000:.2f} mm / {angle:.2f} deg "
               f"actual_pos={pose.left_pos.tolist()} actual_quat_wxyz={pose.left_quat.tolist()} "
               f"target_pos={target.tolist()} backend={backend} reached={reached}")
+        record_feedback("tcp_verification", stage=stage, backend=backend, reached=reached,
+                        position_error_mm=distance * 1000, orientation_error_deg=angle,
+                        actual_pos_m=pose.left_pos, actual_quat_wxyz=pose.left_quat, target_pos_m=target)
         return reached
 
     def _move_left_checked(
@@ -66,8 +71,11 @@ class Tron2LeftMotionApi(ApiBase):
                 report_motion_rejection=True,
             )
             sent = result.get("result") == "success"
+            record_feedback("controller_dispatch", stage=stage, backend=backend, result=result)
         else:
             path, reason = plan_left_tcp_motion(self._env, target, rotation)
+            record_feedback("tcp_plan", stage=stage, backend=backend, reason=reason,
+                            waypoint_count=len(path) if path is not None else 0)
             if path is None:
                 print(f"[{self._motion_log_name}] WARNING: {stage} local planning rejected: {reason}", file=sys.stderr)
                 self._env.record_rejected_motion()
@@ -104,10 +112,13 @@ class Tron2LeftMotionApi(ApiBase):
                         "observer_error": trigger.get("observer_error") or after.get("observer_error"),
                     }
                     print(f"[{self._motion_log_name}] STOPPED_ON_CONTACT {json.dumps(feedback)}", file=sys.stderr)
+                    record_feedback("contact_stop", stage=stage, phase=contact["detected_during"],
+                                    source=trigger["source"], hold_verified=contact["hold_verified"])
                     raise Tron2ServoJContactStop(f"{stage}: left-arm motion aborted")
                 sent = stream["dispatch_completed"]
             else:
                 sent = self._env.move_left_joint_path(path, duration_sec)
+        record_feedback("motion_dispatch", stage=stage, backend=backend, completed=sent)
         reached = self._verify_left_tcp(target, quat, stage, backend)
         if not sent:
             print(f"[{self._motion_log_name}] WARNING: {stage} {backend} execution did not complete.",
@@ -117,6 +128,7 @@ class Tron2LeftMotionApi(ApiBase):
                   file=sys.stderr)
         return sent and reached
 
+    @observe_tool
     def goto_pose_left(
         self,
         pos: list[float] | np.ndarray,

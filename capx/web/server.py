@@ -4,76 +4,104 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime
 import logging
-import os
 from pathlib import Path
 from typing import Any
-from urllib.request import urlopen, Request as UrlRequest
+from urllib.request import urlopen
 
 import tyro
 import uvicorn
-from dataclasses import dataclass
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from capx.envs.configs.instantiate import instantiate
-from capx.utils.launch_utils import _load_config
+from capx.llm.client import ModelRequestOptions
+from capx.utils.trial_config import resolve_trial_config
 from capx.web.async_trial_runner import LaunchArgsCompat, run_trial_async
+from capx.web.dashboard_history import local_asset
+from capx.web.frontend import frontend_dist
 from capx.web.models import (
     ConfigListResponse,
-    InjectPromptCommand,
     LoadConfigRequest,
     LoadConfigResponse,
     SessionState,
     SessionStatusResponse,
     StartTrialRequest,
     StartTrialResponse,
-    StateUpdateEvent,
-    StopCommand,
     StopTrialRequest,
     StopTrialResponse,
 )
-from capx.web.session_manager import Session, get_session_manager
+from capx.web.session_manager import Session, SessionManager
+from capx.web.session_services import SessionServices
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Viser reverse-proxy helpers
-# ---------------------------------------------------------------------------
-_VISER_PORTS = [8080, 8081]
-_viser_port_cache: int | None = None
+def create_app(
+    *,
+    default_config_path: str | None = None,
+    cli_overrides: dict[str, Any] | None = None,
+) -> FastAPI:
+    """Create the interactive server and its session-scoped resources."""
+    manager = SessionManager()
+    services = SessionServices()
 
-
-def _find_viser_port() -> int | None:
-    """Probe candidate ports to find a running Viser server (cached)."""
-    global _viser_port_cache
-    # Try cached port first
-    if _viser_port_cache is not None:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
         try:
-            urlopen(f"http://localhost:{_viser_port_cache}/", timeout=1)
-            return _viser_port_cache
-        except Exception:
-            _viser_port_cache = None
-    for port in _VISER_PORTS:
-        try:
-            urlopen(f"http://localhost:{port}/", timeout=1)
-            _viser_port_cache = port
-            return port
-        except Exception:
-            continue
-    return None
+            yield
+        finally:
+            try:
+                await manager.shutdown()
+            finally:
+                await services.close()
 
-
-def create_app() -> FastAPI:
-    """Create and configure the FastAPI application."""
     app = FastAPI(
         title="CaP-X Interactive Web UI",
         description="Real-time interactive interface for CaP-X robot code execution",
         version="1.0.0",
+        lifespan=lifespan,
     )
+    app.state.default_config_path = default_config_path
+
+    def applies_startup_overrides(config_path: str) -> bool:
+        startup_path = app.state.default_config_path
+        return startup_path is not None and (
+            Path(config_path).expanduser().resolve() == Path(startup_path).expanduser().resolve()
+        )
+
+    async def resolve(config_path: str, edits: dict[str, Any] | None = None):
+        try:
+            return await asyncio.to_thread(
+                resolve_trial_config,
+                config_path,
+                cli_overrides=cli_overrides if applies_startup_overrides(config_path) else None,
+                form_edits=edits,
+            )
+        except FileNotFoundError:
+            raise HTTPException(404, detail="Configuration file not found") from None
+        except Exception:
+            logger.exception("Could not resolve interactive configuration")
+            raise HTTPException(400, detail="Could not load the selected configuration") from None
+
+    def describe_session(session: Session) -> dict[str, Any]:
+        settings = dict(session.settings)
+        if settings:
+            settings["await_user_input_each_turn"] = session.await_user_input_each_turn
+        return {
+            "session_id": session.session_id,
+            "state": session.state,
+            "config_path": session.config_path,
+            "settings": settings,
+            "capabilities": {
+                "viser": session.visualization_mode == "viser",
+                "camera": session.visualization_mode == "camera",
+            },
+        }
 
     # CORS for frontend dev server
     app.add_middleware(
@@ -90,15 +118,14 @@ def create_app() -> FastAPI:
 
     @app.get("/api/default-config")
     async def get_default_config():
-        """Return the default config path passed via launch.py (if any).
-
-        When a config_path was provided on the CLI, ``auto_start`` is set to
-        ``True`` so the frontend can kick off the trial immediately after load.
-        """
-        default_path = getattr(app.state, "default_config_path", None)
+        """Expose the startup configuration without its credentials."""
+        path = app.state.default_config_path
+        trial = await resolve(path) if path is not None else None
         return {
-            "config_path": default_path,
-            "auto_start": default_path is not None,
+            "config_path": path,
+            "default_config_path": path,
+            "auto_start": path is not None,
+            "settings": trial.public_settings() if trial is not None else {},
         }
 
     @app.get("/api/configs", response_model=ConfigListResponse)
@@ -120,186 +147,103 @@ def create_app() -> FastAPI:
 
     @app.post("/api/load-config", response_model=LoadConfigResponse)
     async def load_config(request: LoadConfigRequest):
-        """Load and validate a YAML config file."""
-        config_path = request.config_path
-
-        if not Path(config_path).exists():
-            raise HTTPException(status_code=404, detail=f"Config file not found: {config_path}")
-
-        try:
-            # Create a minimal args object for _load_config
-            @dataclass
-            class MinimalArgs:
-                config_path: str
-                server_url: str = "http://127.0.0.1:8110/chat/completions"
-                model: str = "google/gemini-3.1-pro-preview"
-                temperature: float = 1.0
-                max_tokens: int = 20480
-                reasoning_effort: str = "medium"
-                api_key: str | None = None
-                use_visual_feedback: bool | None = None
-                use_img_differencing: bool | None = None
-                visual_differencing_model: str | None = "google/gemini-3.1-pro-preview"
-                visual_differencing_model_server_url: str | None = "http://127.0.0.1:8110/chat/completions"
-                visual_differencing_model_api_key: str | None = None
-                total_trials: int | None = None
-                num_workers: int | None = None
-                record_video: bool | None = None
-                output_dir: str | None = None
-                debug: bool = False
-                use_oracle_code: bool | None = None
-                use_parallel_ensemble: bool | None = None
-                use_video_differencing: bool | None = None
-                use_wrist_camera: bool | None = None
-                use_multimodel: bool | None = None
-                web_ui: bool | None = None
-                web_ui_port: int | None = None
-
-            args = MinimalArgs(config_path=config_path)
-            env_factory, config, _ = await asyncio.to_thread(_load_config, args)
-
-            # Extract task prompt (no length limit - UI handles display)
-            task_prompt = env_factory.get("cfg", {}).get("prompt", "")
-
-            return LoadConfigResponse(
-                status="loaded",
-                config_summary={
-                    "record_video": config.get("record_video"),
-                    "output_dir": config.get("output_dir"),
-                    "use_visual_feedback": config.get("use_visual_feedback"),
-                    "use_img_differencing": config.get("use_img_differencing"),
-                    "total_trials": config.get("total_trials"),
-                },
-                task_prompt=task_prompt,
-            )
-        except Exception as e:
-            logger.exception(f"Failed to load config: {e}")
-            raise HTTPException(status_code=400, detail=str(e))
+        """Load the safe projection of the settings for the selected YAML."""
+        trial = await resolve(request.config_path)
+        return LoadConfigResponse(
+            status="loaded",
+            config_summary={
+                name: trial.config[name] for name in (
+                    "record_video", "output_dir", "use_visual_feedback", "use_img_differencing", "total_trials",
+                )
+            },
+            settings=trial.public_settings(),
+            task_prompt=trial.env_factory.get("cfg", {}).get("prompt", ""),
+        )
 
     @app.post("/api/start-trial", response_model=StartTrialResponse)
     async def start_trial(request: StartTrialRequest):
-        """Start a new trial execution."""
+        """Reserve one session and start it with the effective settings."""
         config_path = request.config_path
+        if request.auto_start and not applies_startup_overrides(config_path):
+            raise HTTPException(400, detail="Auto-start must use the startup configuration")
 
-        if not Path(config_path).exists():
-            raise HTTPException(status_code=404, detail=f"Config file not found: {config_path}")
+        session, claimed = await manager.claim_start(request.expected_session_id, auto_start=request.auto_start)
+        if not claimed:
+            return StartTrialResponse(status="recovered", **describe_session(session))
 
-        manager = get_session_manager()
-
-        # Create new session
-        session = await manager.create_session()
-
+        session.config_path = config_path
         try:
-            # Build args for config loading
-            @dataclass
-            class LoadArgs:
-                config_path: str
-                server_url: str
-                model: str
-                temperature: float
-                max_tokens: int
-                reasoning_effort: str = "medium"
-                api_key: str | None = None
-                use_visual_feedback: bool | None = None
-                use_img_differencing: bool | None = None
-                visual_differencing_model: str | None = None
-                visual_differencing_model_server_url: str | None = None
-                visual_differencing_model_api_key: str | None = None
-                total_trials: int | None = 1
-                num_workers: int | None = 1
-                record_video: bool | None = None
-                output_dir: str | None = None
-                debug: bool = False
-                use_oracle_code: bool | None = None
-                use_parallel_ensemble: bool | None = None
-                use_video_differencing: bool | None = None
-                use_wrist_camera: bool | None = None
-                use_multimodel: bool | None = None
-                web_ui: bool | None = None
-                web_ui_port: int | None = None
-
-            load_args = LoadArgs(
-                config_path=config_path,
-                server_url=request.server_url,
-                model=request.model,
-                temperature=request.temperature,
-                max_tokens=request.max_tokens,
-                use_visual_feedback=request.use_visual_feedback,
-                use_img_differencing=request.use_img_differencing,
-                visual_differencing_model=request.visual_differencing_model,
-                visual_differencing_model_server_url=request.visual_differencing_model_server_url,
+            edits = request.model_dump(
+                exclude={"config_path", "auto_start", "expected_session_id"}, exclude_unset=True,
             )
-            env_factory, config, _ = await asyncio.to_thread(_load_config, load_args)
+            nullable = {"visual_differencing_model", "visual_differencing_model_server_url"}
+            edits = {name: value for name, value in edits.items() if value is not None or name in nullable}
+            trial = await resolve(config_path, None if request.auto_start else edits)
+            if session.cancel_event.is_set():
+                return StartTrialResponse(status="stopped", **describe_session(session))
 
-            # Process output_dir like launch.py does - add model name to path and create directory
-            if config.get("output_dir"):
-                from datetime import datetime
-                # Add model name and timestamp to output path
-                base_dir = config["output_dir"]
-                model_slug = request.model.replace("/", "_")
+            args = trial.args
+            if trial.config["output_dir"]:
+                slug = args.model.replace("/", "_").replace(chr(92), "_")
+                slug = slug if slug not in {".", ".."} else "model"
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                new_out_dir = f"{base_dir}/{model_slug}/{timestamp}"
-                Path(new_out_dir).mkdir(parents=True, exist_ok=True)
-                config["output_dir"] = new_out_dir
-                logger.info(f"Output directory set to: {new_out_dir}")
+                output_dir = Path(trial.config["output_dir"]) / slug / f"{timestamp}_{session.session_id}"
+                output_dir.mkdir(parents=True, exist_ok=True)
+                trial.config["output_dir"] = str(output_dir)
 
-            # Store in session
-            session.config_path = config_path
-            session.config = config
-            session.env_factory = env_factory
-            session.state = SessionState.LOADING_CONFIG
+            session.config = trial.config
+            session.env_factory = trial.env_factory
+            session.api_servers = trial.api_servers or []
+            session.services = services
+            session.settings = trial.public_settings()
+            session.await_user_input_each_turn = args.await_user_input_each_turn
+            session.execution_timeout = args.execution_timeout
 
-            # Build launch args for trial runner
+            endpoint_options = ModelRequestOptions(use_environment_api_key=False)
             trial_args = LaunchArgsCompat(
-                model=request.model,
-                server_url=request.server_url,
-                api_key=None,
-                max_tokens=request.max_tokens,
-                temperature=request.temperature,
-                reasoning_effort="medium",
-                debug=False,
-                visual_differencing_model=request.visual_differencing_model,
-                visual_differencing_model_server_url=request.visual_differencing_model_server_url,
-                visual_differencing_model_api_key=None,
+                model=args.model,
+                server_url=args.server_url,
+                api_key=args.api_key,
+                max_tokens=args.max_tokens,
+                temperature=args.temperature,
+                reasoning_effort=args.reasoning_effort,
+                debug=args.debug,
+                visual_differencing_model=args.visual_differencing_model,
+                visual_differencing_model_server_url=args.visual_differencing_model_server_url,
+                visual_differencing_model_api_key=args.visual_differencing_model_api_key,
+                request_options=endpoint_options if "server_url" in trial.edited_endpoints else None,
+                visual_differencing_request_options=(
+                    endpoint_options if "visual_differencing_model_server_url" in trial.edited_endpoints else None
+                ),
+                use_legacy_multi_turn_decision_prompt=args.use_legacy_multi_turn_decision_prompt,
             )
-
-            # Set the initial settings on session (can be changed during trial)
-            session.await_user_input_each_turn = request.await_user_input_each_turn
-            session.execution_timeout = request.execution_timeout
-
-            # Start trial in background task
-            session.task = asyncio.create_task(
-                run_trial_async(
-                    session=session,
-                    args=trial_args,
-                )
-            )
-
-            return StartTrialResponse(
-                session_id=session.session_id,
-                status="started",
-            )
-
-        except Exception as e:
-            logger.exception(f"Failed to start trial: {e}")
-            await manager.remove_session(session.session_id)
-            raise HTTPException(status_code=400, detail=str(e))
+            session.task = asyncio.create_task(run_trial_async(session=session, args=trial_args))
+            return StartTrialResponse(status="started", **describe_session(session))
+        except (HTTPException, asyncio.CancelledError):
+            if not session.cancel_event.is_set():
+                await manager.remove_session(session.session_id)
+            raise
+        except Exception:
+            if not session.cancel_event.is_set():
+                await manager.remove_session(session.session_id)
+            logger.exception("Failed to start interactive trial")
+            raise HTTPException(400, detail="Could not start the trial") from None
 
     @app.post("/api/stop", response_model=StopTrialResponse)
     async def stop_trial(request: StopTrialRequest):
         """Stop a running trial."""
-        manager = get_session_manager()
         success = await manager.stop_session(request.session_id)
 
         if not success:
             raise HTTPException(status_code=404, detail="Session not found or not running")
 
-        return StopTrialResponse(status="stopped")
+        session = await manager.get_session(request.session_id)
+        status = "stopping" if session and session.state == SessionState.STOPPING else "stopped"
+        return StopTrialResponse(status=status)
 
     @app.post("/api/inject-prompt")
     async def inject_prompt(session_id: str, text: str):
         """Inject user prompt text into a running session."""
-        manager = get_session_manager()
         success = await manager.inject_prompt(session_id, text)
 
         if not success:
@@ -310,7 +254,6 @@ def create_app() -> FastAPI:
     @app.get("/api/session/{session_id}", response_model=SessionStatusResponse)
     async def get_session_status(session_id: str):
         """Get the status of a session."""
-        manager = get_session_manager()
         session = await manager.get_session(session_id)
 
         if not session:
@@ -327,122 +270,78 @@ def create_app() -> FastAPI:
     @app.get("/api/sessions")
     async def list_sessions():
         """List all active sessions."""
-        manager = get_session_manager()
         return {"sessions": manager.list_sessions()}
 
     @app.get("/api/active-session")
     async def get_active_session():
-        """Get the currently active session (if any).
-
-        Useful for reconnecting after page refresh.
-        """
-        manager = get_session_manager()
-        session = manager.get_active_session()
-        if session:
-            return {
-                "session_id": session.session_id,
-                "state": session.state.value,
-                "config_path": session.config_path,
-            }
-        return {"session_id": None}
-
-    # ========================================================================
-    # WebSocket Endpoint
-    # ========================================================================
+        """Recover the running, paused, or most recent terminal session."""
+        session = manager.get_recoverable_session()
+        return describe_session(session) if session else {"session_id": None}
 
     @app.websocket("/ws/{session_id}")
-    async def websocket_endpoint(websocket: WebSocket, session_id: str):
-        """WebSocket connection for real-time trial updates."""
-        manager = get_session_manager()
+    async def websocket_endpoint(websocket: WebSocket, session_id: str, after: int = -1):
+        """Subscribe to trial events starting after the client's last event."""
         session = await manager.get_session(session_id)
-
-        if not session:
+        if session is None:
             await websocket.close(code=4004, reason="Session not found")
             return
 
         await websocket.accept()
-        session.websockets.append(websocket)
-        logger.info(f"WebSocket connected for session {session_id}")
-
-        # Replay event history so reconnecting clients see all past messages
-        if session.event_history:
-            logger.info(f"Replaying {len(session.event_history)} events for session {session_id}")
-            for event_json in session.event_history:
-                try:
-                    await websocket.send_text(event_json)
-                except Exception:
-                    break
-
-        # Send current state
-        await websocket.send_text(
-            StateUpdateEvent(
-                session_id=session_id,
-                state=session.state,
-            ).model_dump_json()
-        )
-
+        await session.attach(websocket, after)
         try:
             while True:
-                # Receive commands from client
-                data = await websocket.receive_text()
                 try:
-                    message = json.loads(data)
-                    msg_type = message.get("type")
-
-                    if msg_type == "stop":
-                        logger.info(f"Stop command received for session {session_id}")
-                        await manager.stop_session(session_id)
-
-                    elif msg_type == "inject_prompt":
-                        text = message.get("text", "")
-                        if text:
-                            await manager.inject_prompt(session_id, text)
-                            logger.info(f"Injected prompt: {text[:50]}...")
-
-                    elif msg_type == "resume":
-                        # Put empty string to unblock the queue wait
-                        if session.state == SessionState.AWAITING_USER_INPUT:
-                            await session.user_injection_queue.put("")
-
-                    elif msg_type == "update_settings":
-                        # Update session settings dynamically during a trial
-                        if "await_user_input_each_turn" in message:
-                            session.await_user_input_each_turn = message["await_user_input_each_turn"]
-                            logger.info(f"Updated await_user_input_each_turn to {session.await_user_input_each_turn}")
-
+                    message = json.loads(await websocket.receive_text())
                 except json.JSONDecodeError:
-                    logger.warning(f"Invalid JSON received: {data}")
-
+                    logger.warning("Invalid JSON on trial WebSocket")
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                command = message.get("type")
+                if command == "stop":
+                    await manager.stop_session(session_id)
+                elif command == "inject_prompt":
+                    text = message.get("text")
+                    if isinstance(text, str) and text:
+                        await manager.inject_prompt(session_id, text)
+                elif command == "resume":
+                    await manager.resume_session(session_id)
+                elif command == "update_settings":
+                    enabled = message.get("await_user_input_each_turn")
+                    if isinstance(enabled, bool):
+                        await manager.set_await_user_input(session_id, enabled)
         except WebSocketDisconnect:
-            logger.info(f"WebSocket disconnected for session {session_id}")
+            pass
         finally:
-            if websocket in session.websockets:
-                session.websockets.remove(websocket)
-            # Check if session should be cleaned up
-            await manager.on_websocket_disconnect(session_id)
+            await session.detach(websocket)
 
     # ========================================================================
     # Viser reverse proxy  (avoids port-forwarding issues)
     # ========================================================================
 
+    def active_viser_port() -> int | None:
+        session = manager.get_active_session()
+        if session and session.visualization_mode == "viser":
+            return session.viser_port
+        return None
+
+    def read_viser_resource(url: str) -> tuple[bytes, str]:
+        with urlopen(url, timeout=5) as response:
+            return response.read(), response.headers.get("Content-Type", "application/octet-stream")
+
     async def _proxy_viser_http(path: str = "", query: str = "") -> Response:
         """Forward an HTTP request to the local Viser server."""
-        port = await asyncio.to_thread(_find_viser_port)
+        port = active_viser_port()
         if port is None:
             return Response(
                 content="Viser server not available — is the trial running?",
                 status_code=503,
             )
-        url = f"http://localhost:{port}/{path}"
+        url = f"http://127.0.0.1:{port}/{path}"
         if query:
             url += f"?{query}"
         try:
-            req = UrlRequest(url)
-            resp = await asyncio.to_thread(urlopen, req, None, 5)
-            content = await asyncio.to_thread(resp.read)
-            content_type = resp.headers.get(
-                "Content-Type", "application/octet-stream"
-            )
+            content, content_type = await asyncio.to_thread(read_viser_resource, url)
             return Response(content=content, media_type=content_type)
         except Exception as exc:
             return Response(content=f"Proxy error: {exc}", status_code=502)
@@ -465,7 +364,7 @@ def create_app() -> FastAPI:
         (replacing http→ws and stripping the trailing slash), so the iframe at
         ``/viser-proxy/`` connects to ``ws://host/viser-proxy``.
         """
-        port = await asyncio.to_thread(_find_viser_port)
+        port = active_viser_port()
         if port is None:
             await websocket.close(code=1013, reason="Viser not running")
             return
@@ -481,7 +380,7 @@ def create_app() -> FastAPI:
 
         try:
             viser_ws = await ws_connect(
-                f"ws://localhost:{port}/",
+                f"ws://127.0.0.1:{port}/",
                 subprotocols=(
                     [websockets.Subprotocol(p) for p in client_protocols]
                     if client_protocols
@@ -531,6 +430,7 @@ def create_app() -> FastAPI:
             )
             for task in pending:
                 task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         except Exception as exc:
             logger.warning(f"Viser WS proxy error: {exc}")
         finally:
@@ -545,21 +445,20 @@ def create_app() -> FastAPI:
     # ========================================================================
 
     # Check if built frontend exists
-    frontend_dist = Path(__file__).parent.parent.parent / "web-ui" / "dist"
-    if frontend_dist.exists():
-        app.mount("/assets", StaticFiles(directory=frontend_dist / "assets"), name="assets")
+    dist = frontend_dist()
+    if (dist / "index.html").is_file():
+        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
 
         @app.get("/")
         async def serve_frontend():
-            return FileResponse(frontend_dist / "index.html")
+            return FileResponse(dist / "index.html")
 
         @app.get("/{path:path}")
         async def serve_frontend_routes(path: str):
             # Try to serve static file, otherwise serve index.html for SPA routing
-            file_path = frontend_dist / path
-            if file_path.exists() and file_path.is_file():
-                return FileResponse(file_path)
-            return FileResponse(frontend_dist / "index.html")
+            if (asset := local_asset(dist, path)) is not None:
+                return FileResponse(asset)
+            return FileResponse(dist / "index.html")
 
     return app
 

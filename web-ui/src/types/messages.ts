@@ -4,11 +4,13 @@ export type SessionState =
   | 'loading_config'
   | 'running'
   | 'awaiting_user_input'
+  | 'stopping'
+  | 'stopped'
   | 'complete'
   | 'error';
 
 // Decision types
-export type DecisionType = 'initial' | 'regenerate' | 'finish';
+export type DecisionType = 'initial' | 'regenerate' | 'finish' | 'no_decision';
 
 // Thinking phases
 export type ThinkingPhase = 'initial' | 'multi_turn_decision';
@@ -21,6 +23,7 @@ export interface WSEventBase {
   type: string;
   timestamp: string;
   session_id: string;
+  seq?: number;
 }
 
 export interface EnvironmentInitEvent extends WSEventBase {
@@ -28,6 +31,8 @@ export interface EnvironmentInitEvent extends WSEventBase {
   status: string; // "starting", "resetting", "complete", "building_description", "description_complete"
   message: string | null;
   description_content: string | null;
+  capabilities?: VisualizationCapabilities;
+  visualization_mode?: 'camera' | 'viser';
 }
 
 export interface ModelThinkingEvent extends WSEventBase {
@@ -86,12 +91,21 @@ export interface VisualFeedbackEvent extends WSEventBase {
   description?: string;
 }
 
+export interface CameraFrameEvent extends WSEventBase {
+  type: 'camera_frame';
+  image_base64?: string | null;
+  source?: string;
+  status?: 'ready' | 'unavailable' | 'superseded';
+}
+
 export interface ImageAnalysisEvent extends WSEventBase {
   type: 'image_analysis';
   analysis_type: 'initial_description' | 'state_comparison';
   content: string;
   model_used?: string;
 }
+
+export type ExecutionStepStatus = 'started' | 'succeeded' | 'rejected' | 'error';
 
 export interface ExecutionStepEvent extends WSEventBase {
   type: 'execution_step';
@@ -101,6 +115,9 @@ export interface ExecutionStepEvent extends WSEventBase {
   text: string;
   images: string[];  // Base64 encoded images
   highlight?: boolean;  // If true, display with highlighted color scheme
+  step_id?: string | null;
+  status?: ExecutionStepStatus | null;
+  details?: Record<string, unknown> | null;
 }
 
 export interface UserPromptRequestEvent extends WSEventBase {
@@ -116,12 +133,20 @@ export interface TrialCompleteEvent extends WSEventBase {
   task_completed: boolean | null;
   num_regenerations: number;
   num_code_blocks: number;
+  model_finished?: boolean;
   summary: string;
 }
 
 export interface StateUpdateEvent extends WSEventBase {
   type: 'state_update';
   state: SessionState;
+  settings?: TrialSettings;
+  capabilities?: VisualizationCapabilities;
+}
+
+export interface SettingsUpdateEvent extends WSEventBase {
+  type: 'settings_update';
+  settings: TrialSettings;
 }
 
 export interface ErrorEvent extends WSEventBase {
@@ -140,11 +165,13 @@ export type WSEvent =
   | CodeExecutionStartEvent
   | CodeExecutionResultEvent
   | VisualFeedbackEvent
+  | CameraFrameEvent
   | ExecutionStepEvent
   | ImageAnalysisEvent
   | UserPromptRequestEvent
   | TrialCompleteEvent
   | StateUpdateEvent
+  | SettingsUpdateEvent
   | ErrorEvent;
 
 // ============================================================================
@@ -183,18 +210,17 @@ export interface LoadConfigRequest {
   config_path: string;
 }
 
-export interface LoadConfigResponse {
-  status: string;
-  config_summary: Record<string, unknown>;
-  task_prompt: string | null;
+export interface VisualizationCapabilities {
+  viser: boolean;
+  camera: boolean;
 }
 
-export interface StartTrialRequest {
-  config_path: string;
+export interface TrialSettings {
   model?: string;
   server_url?: string;
   temperature?: number;
   max_tokens?: number;
+  reasoning_effort?: string;
   use_visual_feedback?: boolean | null;
   use_img_differencing?: boolean | null;
   visual_differencing_model?: string | null;
@@ -203,8 +229,29 @@ export interface StartTrialRequest {
   execution_timeout?: number;
 }
 
-export interface StartTrialResponse {
+export interface LoadConfigResponse {
+  status: string;
+  config_summary: Record<string, unknown>;
+  task_prompt: string | null;
+  settings?: TrialSettings;
+  capabilities?: VisualizationCapabilities;
+}
+
+export interface StartTrialRequest extends TrialSettings {
+  config_path: string;
+  auto_start?: boolean;
+  expected_session_id?: string;
+}
+
+export interface SessionSnapshot {
   session_id: string;
+  state?: SessionState;
+  config_path?: string | null;
+  settings?: TrialSettings;
+  capabilities?: VisualizationCapabilities;
+}
+
+export interface StartTrialResponse extends SessionSnapshot {
   status: string;
 }
 
@@ -230,8 +277,11 @@ export type ChatMessageType =
 export interface ExecutionStepData {
   toolName: string;
   text: string;
-  images: string[];  // Base64 encoded images
+  images: string[];  // Same-origin attachments or live WebSocket images
   stepIndex: number;
+  stepId?: string | null;
+  status?: ExecutionStepStatus | null;
+  details?: Record<string, unknown> | null;
   highlight?: boolean;  // If true, display with highlighted color scheme
 }
 
@@ -249,6 +299,7 @@ export interface ChatMessage {
   stderr?: string;
   reward?: number;
   taskCompleted?: boolean | null;
+  modelFinished?: boolean;
   imageBase64?: string;
   summary?: string;
   error?: string;

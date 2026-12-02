@@ -392,6 +392,11 @@ LimX TRON2 uses the same evaluation harness as Franka and R1Pro. See the
 [TRON2 development and evaluation guide](docs/tron2.md) for controller setup,
 RGB-D and CGN evaluations, and the dashboard.
 
+The React batch dashboard uses `python3 -m capx.web.dashboard` on port 8120.
+The interactive single-trial UI uses `python -m capx.envs.launch --web-ui True`
+on port 8200. See the [TRON2 launcher guide](docs/tron2-runner.md#输出与看板)
+for frontend builds, port overrides, and the explicit legacy dashboard option.
+
 Headless runs write to `Cap-X-experiments/` beside the checkout by default.
 Set `CAPX_EXPERIMENTS` for a different experiment directory.
 

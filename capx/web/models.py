@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -21,6 +21,8 @@ class SessionState(str, Enum):
     LOADING_CONFIG = "loading_config"
     RUNNING = "running"
     AWAITING_USER_INPUT = "awaiting_user_input"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
     COMPLETE = "complete"
     ERROR = "error"
 
@@ -31,6 +33,7 @@ class DecisionType(str, Enum):
     INITIAL = "initial"
     REGENERATE = "regenerate"
     FINISH = "finish"
+    NO_DECISION = "no_decision"
 
 
 class ThinkingPhase(str, Enum):
@@ -59,7 +62,18 @@ class EnvironmentInitEvent(WSEventBase):
     type: str = "environment_init"
     status: str  # "starting", "complete", "building_description", "description_complete"
     message: str | None = None
-    description_content: str | None = None  # The actual description text (for description_complete)
+    description_content: str | None = None  # For description_complete
+    visualization_mode: Literal["camera", "viser"] | None = None
+    viser_port: int | None = None
+
+
+class CameraFrameEvent(WSEventBase):
+    """Session camera preview, independent of the model input."""
+
+    type: str = "camera_frame"
+    image_base64: str | None = None
+    source: str | None = None
+    status: str | None = None
 
 
 class ModelThinkingEvent(WSEventBase):
@@ -140,6 +154,9 @@ class ExecutionStepEvent(WSEventBase):
     text: str  # Description text (supports markdown)
     images: list[str] = Field(default_factory=list)  # Base64 encoded images
     highlight: bool = False  # If True, display with highlighted color scheme
+    step_id: str | None = None
+    status: Literal["started", "succeeded", "rejected", "error"] | None = None
+    details: dict[str, Any] | None = None
 
 
 class VisualFeedbackEvent(WSEventBase):
@@ -174,6 +191,8 @@ class TrialCompleteEvent(WSEventBase):
     success: bool
     total_reward: float
     task_completed: bool | None = None
+    model_finished: bool | None = None
+    termination_reason: str | None = None
     num_regenerations: int
     num_code_blocks: int
     summary: str
@@ -184,6 +203,7 @@ class StateUpdateEvent(WSEventBase):
 
     type: str = "state_update"
     state: SessionState
+    settings: dict[str, Any] | None = None
 
 
 class ErrorEvent(WSEventBase):
@@ -246,30 +266,38 @@ class LoadConfigResponse(BaseModel):
 
     status: str
     config_summary: dict[str, Any] = Field(default_factory=dict)
+    settings: dict[str, Any] = Field(default_factory=dict)
     task_prompt: str | None = None
 
 
 class StartTrialRequest(BaseModel):
-    """Request to start a trial."""
+    """Start a trial with just the browser fields the operator edited."""
 
     config_path: str
-    model: str = "google/gemini-3.1-pro-preview"
-    server_url: str = "http://127.0.0.1:8110/chat/completions"
-    temperature: float = 1.0
-    max_tokens: int = 20480
+    auto_start: bool = False
+    expected_session_id: str | None = None
+    model: str | None = Field(default=None, min_length=1)
+    server_url: str | None = Field(default=None, min_length=1)
+    temperature: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    max_tokens: int | None = Field(default=None, ge=1)
+    reasoning_effort: str | None = None
     use_visual_feedback: bool | None = None
     use_img_differencing: bool | None = None
-    visual_differencing_model: str | None = "google/gemini-3.1-pro-preview"
-    visual_differencing_model_server_url: str | None = "http://127.0.0.1:8110/chat/completions"
-    await_user_input_each_turn: bool = False
-    execution_timeout: int = 180  # seconds per code block execution
+    visual_differencing_model: str | None = None
+    visual_differencing_model_server_url: str | None = None
+    await_user_input_each_turn: bool | None = None
+    execution_timeout: int | None = Field(default=None, ge=1)
 
 
 class StartTrialResponse(BaseModel):
-    """Response after starting trial."""
+    """Started or recovered session."""
 
     session_id: str
     status: str
+    state: SessionState
+    config_path: str | None = None
+    settings: dict[str, Any] = Field(default_factory=dict)
+    capabilities: dict[str, bool] = Field(default_factory=dict)
 
 
 class StopTrialRequest(BaseModel):

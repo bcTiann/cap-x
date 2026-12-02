@@ -32,6 +32,9 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 
 
 class RobosuiteHandoverEnv(BaseEnv):
+
+    supports_viser = True
+
     def __init__(
         self,
         controller_cfg: str = "capx/integrations/robosuite/controllers/config/robots/panda_joint_ctrl.json",

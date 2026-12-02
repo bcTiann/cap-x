@@ -1,18 +1,23 @@
 import contextlib
 import io
+import logging
 import sys
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, SupportsFloat
+from inspect import signature
+from typing import Any, Literal, SupportsFloat
 
 import numpy as np
 from gymnasium import Env, spaces
 
-from capx.envs.base import BaseEnv, ObsType, get_env
-from capx.envs.configs.instantiate import instantiate as cfg_instantiate
+from capx.envs.base import BaseEnv, ObsType, create_interactive_env, get_env, supports_viser
+from capx.envs.configs.instantiate import instantiate as cfg_instantiate, locate
 from capx.envs.configs.loader import DictLoader
 from capx.integrations.base_api import ApiBase, get_api
+
+logger = logging.getLogger(__name__)
 
 
 class Tee(io.TextIOBase):
@@ -53,6 +58,32 @@ class CodeExecEnvConfig:
     privileged: bool = False
     enable_render: bool = True
     viser_debug: bool = False
+    interactive: bool = False
+
+
+def _interactive_low_level_config(source: Mapping[str, Any]) -> dict:
+    config = dict(source)
+    if (target := config.get("_target_")) is None:
+        return config
+    factory = locate(target) if isinstance(target, str) else target
+    parameters = signature(factory).parameters
+    if "enable_render" in parameters:
+        config["enable_render"] = True
+    if "viser_debug" in parameters:
+        config["viser_debug"] = supports_viser(factory)
+    return config
+
+
+def interactive_env_factory(factory: Mapping[str, Any]) -> dict:
+    """Prepare a fresh interactive environment without modifying the selected profile."""
+    result = deepcopy(dict(factory))
+    cfg = result.get("cfg")
+    if isinstance(cfg, Mapping):
+        cfg = result["cfg"] = dict(cfg)
+        cfg["interactive"] = True
+        if isinstance(low_level := cfg.get("low_level"), Mapping):
+            cfg["low_level"] = _interactive_low_level_config(low_level)
+    return result
 
 
 class SimpleExecutor:
@@ -91,38 +122,75 @@ class CodeExecutionEnvBase(Env):
     def __init__(self, cfg: CodeExecEnvConfig) -> None:
         super().__init__()
         self.cfg = cfg
+        self._interactive_closed = False
         self.low_level_env: BaseEnv = self._build_low_level(
             cfg.low_level, cfg.privileged, cfg.enable_render, cfg.viser_debug
         )  # type: ignore[assignment]
-        # Create APIs once; maximize sharing inside a worker via lru_cache in get_api
-        self._apis: dict[str, ApiBase] = {n: get_api(n)(self.low_level_env) for n in cfg.apis}
-        # for api in self._apis.values():
-        #     api.set_env(self.low_level_env)
-        self._executor = SimpleExecutor(self.low_level_env, self._apis)
-        self._step_count = 0
-        self.action_space = spaces.Text(max_length=4096)
-        self.observation_space = spaces.Dict({"task_prompt": spaces.Text(max_length=4096)})
+        try:
+            # Create APIs once; maximize sharing inside a worker via lru_cache in get_api
+            self._apis: dict[str, ApiBase] = {n: get_api(n)(self.low_level_env) for n in cfg.apis}
+            # for api in self._apis.values():
+            #     api.set_env(self.low_level_env)
+            self._executor = SimpleExecutor(self.low_level_env, self._apis)
+            self._step_count = 0
+            self.action_space = spaces.Text(max_length=4096)
+            self.observation_space = spaces.Dict({"task_prompt": spaces.Text(max_length=4096)})
 
-        # Prompt priority: YAML config (cfg.prompt) overrides the class attribute (self.prompt).
-        # The class attribute serves as the single source of truth for the default task prompt.
-        # YAML configs should only set prompt when they need to override the class default
-        # (e.g., multi-turn variants that add extra instructions).
-        self._task_prompt = cfg.prompt if cfg.prompt is not None else self.prompt
+            # Prompt priority: YAML config (cfg.prompt) overrides the class attribute (self.prompt).
+            # The class attribute serves as the single source of truth for the default task prompt.
+            # YAML configs should only set prompt when they need to override the class default
+            # (e.g., multi-turn variants that add extra instructions).
+            self._task_prompt = cfg.prompt if cfg.prompt is not None else self.prompt
 
-        # Oracle code: YAML config overrides class attribute
-        if cfg.oracle_code is not None:
-            self.oracle_code = cfg.oracle_code
-        self._system_prompt = (
-            "You are a helpful assistant that generates Python code to directly solve the task."
-        )
-        self._full_prompt = [
-            {"role": "system", "content": self._system_prompt},
-            {"role": "user", "content": [{"type": "text", "text": self._get_complete_prompt()}]},
-        ]
+            # Oracle code: YAML config overrides class attribute
+            if cfg.oracle_code is not None:
+                self.oracle_code = cfg.oracle_code
+            self._system_prompt = (
+                "You are a helpful assistant that generates Python code to directly solve the task."
+            )
+            self._full_prompt = [
+                {"role": "system", "content": self._system_prompt},
+                {"role": "user", "content": [{"type": "text", "text": self._get_complete_prompt()}]},
+            ]
 
-        # Persistent execution namespace to retain variables across steps
-        self._exec_globals: dict[str, Any] = {}
-        self._init_exec_globals()
+            # Persistent execution namespace to retain variables across steps
+            self._exec_globals: dict[str, Any] = {}
+            self._init_exec_globals()
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                logger.warning("Could not close the environment after initialization failed", exc_info=True)
+            raise
+
+    @property
+    def viser_port(self) -> int | None:
+        if self._interactive_closed or not supports_viser(type(self.low_level_env)):
+            return None
+        server = getattr(self.low_level_env, "viser_server", None)
+        get_port = getattr(server, "get_port", None)
+        port = get_port() if callable(get_port) else None
+        return port if type(port) is int and 1 <= port <= 65535 else None
+
+    @property
+    def visualization_mode(self) -> Literal["camera", "viser"]:
+        return "viser" if self.viser_port is not None else "camera"
+
+    def close(self) -> None:
+        if not self.cfg.interactive or self._interactive_closed:
+            return
+        self._interactive_closed = True
+        if getattr(self.low_level_env, "reuse_interactive_instance", False):
+            return
+        viewer = getattr(self.low_level_env, "viser_server", None)
+        stop = getattr(viewer, "stop", None)
+        try:
+            if callable(stop):
+                stop()
+        finally:
+            close = getattr(self.low_level_env, "close", None)
+            if callable(close):
+                close()
 
     # Functions that can be overridden by subclasses
     def compute_reward(self) -> float:
@@ -218,10 +286,11 @@ class CodeExecutionEnvBase(Env):
             if src.endswith(".yaml") or src.endswith(".yml"):
                 cfg = DictLoader.load(src)
                 if isinstance(cfg, dict) and "_target_" in cfg:
-                    return cfg_instantiate(cfg)  # type: ignore[no-any-return]
+                    return cfg_instantiate(_interactive_low_level_config(cfg) if self.cfg.interactive else cfg)
                 return cfg  # type: ignore[return-value]
-            else:
-                return get_env(src, privileged=privileged, enable_render=enable_render, viser_debug=viser_debug)
+            if self.cfg.interactive:
+                return create_interactive_env(src, privileged=privileged)
+            return get_env(src, privileged=privileged, enable_render=enable_render, viser_debug=viser_debug)
         return src
 
     def _get_observation(self) -> dict[str, Any]:
@@ -270,8 +339,16 @@ class CodeExecutionEnvBase(Env):
         obs = self._get_observation()
         # Force viser 3D view update after code execution so the scene
         # reflects the final state (sim substep updates may have been skipped).
-        if hasattr(self.low_level_env, "viser_debug") and self.low_level_env.viser_debug:
-            self.low_level_env._update_viser_server()
+        update_viser = getattr(self.low_level_env, "_update_viser_server", None)
+        viser_active = (self.visualization_mode == "viser" if self.cfg.interactive
+                        else getattr(self.low_level_env, "viser_debug", False))
+        if viser_active and callable(update_viser):
+            try:
+                update_viser()
+            except Exception:
+                if not self.cfg.interactive:
+                    raise
+                logger.warning("Could not update the interactive 3D viewer", exc_info=True)
         reward = self.compute_reward()
         if hasattr(self.low_level_env, "task_completed"):
             task_completed = self.low_level_env.task_completed()

@@ -248,7 +248,8 @@ export function ChatMessageComponent({ message }: ChatMessageComponentProps) {
                     ? 'bg-accent/10 text-accent border border-accent/20'
                     : 'bg-blue-900/20 text-blue-400 border border-blue-800/50'
                 }`}>
-                  {message.decision === 'finish' ? 'Finish' : message.decision === 'regenerate' ? 'Regenerate' : message.decision}
+                  {message.decision === 'finish' ? 'FINISH' : message.decision === 'regenerate' ? 'Regenerate'
+                    : message.decision === 'no_decision' ? 'No valid decision' : 'Initial'}
                 </span>
               )}
             </div>
@@ -408,9 +409,11 @@ export function ChatMessageComponent({ message }: ChatMessageComponentProps) {
       );
 
     case 'completion': {
-      const isSuccess = Boolean(message.success);
+      const isSuccess = message.taskCompleted === true;
+      const title = isSuccess ? 'Task completed' : message.taskCompleted === false
+        ? 'Task not completed' : 'Task outcome unknown';
       return (
-        <div className={`p-5 rounded-lg border msg-enter animate-scale-in ${
+        <div aria-label="Trial outcome" className={`p-5 rounded-lg border msg-enter animate-scale-in ${
           isSuccess
             ? 'bg-nv-green/5 border-nv-green/20'
             : 'bg-red-950/30 border-red-800/20'
@@ -429,11 +432,14 @@ export function ChatMessageComponent({ message }: ChatMessageComponentProps) {
             </div>
             <div>
               <div className={`font-display font-bold text-sm ${isSuccess ? 'text-nv-green' : 'text-red-400'}`}>
-                {isSuccess ? 'Trial Completed Successfully' : 'Trial Failed'}
+                {title}
               </div>
-              <div className="text-xs text-text-tertiary mt-0.5">
-                {isSuccess ? 'The model finished the task' : 'Maximum turns exceeded'}
-              </div>
+              {typeof message.reward === 'number' && <div className="text-xs text-text-tertiary mt-0.5">
+                Reward: {message.reward}
+              </div>}
+              {message.modelFinished && <div className="text-xs text-text-tertiary mt-0.5">
+                Model decision: FINISH
+              </div>}
             </div>
           </div>
           {message.summary && (

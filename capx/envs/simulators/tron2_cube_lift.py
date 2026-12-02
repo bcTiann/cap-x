@@ -238,6 +238,8 @@ def _rotmat_to_quat_wxyz(rot: np.ndarray) -> np.ndarray:
 class Tron2CubeLiftLowLevel(BaseEnv):
     """Simulate the controller's motors and tabletop in one MuJoCo world."""
 
+    supports_viser = False
+
     def __init__(
         self,
         *,
@@ -336,6 +338,8 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         # Offscreen renderer (created lazily when needed)
         self._renderer: mujoco.Renderer | None = None
         self._record_frames = False
+        self._preview_frames = False
+        self._next_preview_at = 0.0
         self._frame_buffer: list[np.ndarray] = []
         self.on_frame: Callable[[np.ndarray], None] | None = None
         self._record_stride = 2  # approximately 20 frames per second during motion
@@ -470,8 +474,16 @@ class Tron2CubeLiftLowLevel(BaseEnv):
             self._check_physics()
             start = time.monotonic()
             self._record_ticks += 1
-            if self._record_frames and self._record_ticks % self._record_stride == 0:
-                self._record_frame()
+            if self._record_frames:
+                if self._record_ticks % self._record_stride == 0:
+                    self._record_frame()
+            elif self._preview_frames and self.on_frame is not None and start >= self._next_preview_at:
+                self._next_preview_at = start + 0.25
+                try:
+                    self.on_frame(self.render())
+                except Exception:
+                    self._preview_frames = False
+                    _LOG.warning("Could not publish TRON2's live camera preview", exc_info=True)
             self._physics_stop.wait(max(0.0, min(remaining, 0.025) - (time.monotonic() - start)))
         self._check_physics()
 
@@ -905,6 +917,11 @@ class Tron2CubeLiftLowLevel(BaseEnv):
         return [row.copy() for row in rows]
 
     # ----------------------- Video Capture (CaP-X Compatible) -----------------------
+
+    def enable_camera_preview(self, enabled: bool = True) -> None:
+        """Publish live motion frames without accumulating them in the video buffer."""
+        self._preview_frames = enabled
+        self._next_preview_at = 0.0
 
     def enable_video_capture(
         self,

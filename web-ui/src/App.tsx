@@ -3,26 +3,70 @@ import { useTrialState } from './hooks/useTrialState';
 import { ConfigStartControl } from './components/ConfigStartControl';
 import { ChatPanel } from './components/ChatPanel';
 import { VisualizationPanel } from './components/VisualizationPanel';
+import type { TrialSettings } from './types/messages';
 
 const FALLBACK_CONFIG = 'env_configs/cube_stack/franka_robosuite_cube_stack.yaml';
 
+type NumericKey = 'temperature' | 'execution_timeout' | 'max_tokens';
+type Edits = Omit<TrialSettings, NumericKey> & Partial<Record<NumericKey, string>>;
+
+const numericKeys: NumericKey[] = ['temperature', 'execution_timeout', 'max_tokens'];
+const fields = [
+  ['Server URL', 'server_url', 'text'],
+  ['Temperature', 'temperature', 'number'],
+  ['Execution timeout (s)', 'execution_timeout', 'number'],
+  ['Maximum tokens', 'max_tokens', 'number'],
+  ['Reasoning effort', 'reasoning_effort', 'text'],
+  ['Vision model', 'visual_differencing_model', 'text'],
+  ['Vision model server URL', 'visual_differencing_model_server_url', 'text'],
+] as const;
+const modelOptions = [
+  'google/gemini-3.1-pro-preview', 'google/gemini-3.1-pro', 'google/gemini-2.5-flash-lite',
+  'anthropic/claude-opus-4-5', 'anthropic/claude-sonnet-4', 'anthropic/claude-haiku-4-5',
+  'openai/gpt-5.2', 'openai/gpt-5.1', 'openai/gpt-5.1-codex', 'openai/o4-mini', 'openai/o1',
+  'deepseek/deepseek-v3-0324', 'deepseek/deepseek-r1-0528', 'qwen/qwen-235b-a22b',
+  'moonshotai/kimi-k2-instruct',
+];
+
+function formOverrides(edits: Edits): TrialSettings {
+  const {temperature, execution_timeout, max_tokens, ...settings} = edits;
+  const overrides: TrialSettings = {...settings};
+  const input = {temperature, execution_timeout, max_tokens};
+  for (const key of numericKeys) {
+    const text = input[key];
+    if (text === undefined || text.trim() === '') continue;
+    const value = Number(text);
+    if (!Number.isFinite(value) || (key === 'temperature' ? value < 0 : !Number.isInteger(value) || value < 1)) {
+      throw new Error('Enter a valid ' + key.replace(/_/g, ' ') + '.');
+    }
+    overrides[key] = value;
+  }
+  for (const key of ['model', 'server_url', 'reasoning_effort', 'visual_differencing_model',
+    'visual_differencing_model_server_url'] as const) {
+    const text = overrides[key];
+    if (typeof text === 'string') {
+      if (text.trim()) overrides[key] = text.trim();
+      else if (key === 'visual_differencing_model' || key === 'visual_differencing_model_server_url') overrides[key] = null;
+      else delete overrides[key];
+    }
+  }
+  return overrides;
+}
+
 function App() {
   const trial = useTrialState();
-  const [model, setModel] = useState('google/gemini-3.1-pro-preview');
-  const [serverUrl, setServerUrl] = useState('http://127.0.0.1:8110/chat/completions');
-  const [temperature, setTemperature] = useState(1.0);
-  const [awaitUserInput, setAwaitUserInput] = useState(true);
-  const [executionTimeout, setExecutionTimeout] = useState(180);
+  const [edits, setEdits] = useState<Edits>({});
+  const [initializationError, setInitializationError] = useState('');
+  const [formError, setFormError] = useState('');
   const [hasCheckedSession, setHasCheckedSession] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const changeEdit = <Key extends keyof Edits>(key: Key, value: Edits[Key]) =>
+    setEdits(previous => ({...previous, [key]: value}));
 
   // Resizable panel
   const [splitPercent, setSplitPercent] = useState(60);
   const draggingRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
-
-  // Ref to track whether we should auto-start after config loads
-  const autoStartRef = useRef(false);
 
   // Close settings popover when clicking outside
   const settingsRef = useRef<HTMLDivElement>(null);
@@ -38,57 +82,69 @@ function App() {
     }
   }, [showSettings]);
 
-  // Check for active session on mount, then load default config
+  const {attachSession, checkActiveSession, loadConfig, startTrial} = trial;
   useEffect(() => {
-    const init = async () => {
-      const activeSession = await trial.checkActiveSession();
-      if (activeSession?.session_id) {
-        trial.reconnectToSession(
-          activeSession.session_id,
-          activeSession.config_path || FALLBACK_CONFIG
-        );
-        if (activeSession.config_path) {
-          trial.loadConfig(activeSession.config_path);
-        }
-        setHasCheckedSession(true);
-        return;
-      }
-
+    const controller = new AbortController();
+    const {signal} = controller;
+    async function initialize() {
       try {
-        const resp = await fetch('/api/default-config');
-        const data = await resp.json();
-        const configPath = data.config_path || FALLBACK_CONFIG;
-        const shouldAutoStart = data.auto_start === true;
-
-        const loaded = await trial.loadConfig(configPath);
-
-        if (shouldAutoStart && loaded) {
-          autoStartRef.current = true;
+        const session = await checkActiveSession(signal);
+        if (signal.aborted) return;
+        if (session) {
+          attachSession(session);
+          return;
+        }
+        const response = await fetch('/api/default-config', {signal});
+        if (!response.ok) throw new Error('Could not load the default configuration.');
+        const data = await response.json();
+        const configPath = data.default_config_path || data.config_path || FALLBACK_CONFIG;
+        const loaded = await loadConfig(configPath, signal);
+        if (loaded && data.auto_start === true && !signal.aborted) {
+          await startTrial({config_path: configPath, auto_start: true}, signal);
         }
       } catch {
-        trial.loadConfig(FALLBACK_CONFIG);
+        if (!signal.aborted) setInitializationError('Could not reach the trial server.');
+      } finally {
+        if (!signal.aborted) setHasCheckedSession(true);
       }
-      setHasCheckedSession(true);
-    };
-    init();
-  }, []);
-
-  // Auto-start trial once config is loaded and flag is set
-  useEffect(() => {
-    if (autoStartRef.current && trial.configPath && trial.state === 'idle' && hasCheckedSession) {
-      autoStartRef.current = false;
-      trial.startTrial({
-        config_path: trial.configPath,
-        model,
-        server_url: serverUrl,
-        temperature,
-        await_user_input_each_turn: awaitUserInput,
-        execution_timeout: executionTimeout,
-      });
     }
-  }, [trial.configPath, trial.state, hasCheckedSession]);
+    void initialize();
+    return () => controller.abort();
+  }, [attachSession, checkActiveSession, loadConfig, startTrial]);
 
+  const isBusy = ['loading_config', 'running', 'awaiting_user_input', 'stopping'].includes(trial.state);
   const isRunning = trial.state === 'running' || trial.state === 'awaiting_user_input';
+  const awaitUserInput = edits.await_user_input_each_turn ?? trial.settings.await_user_input_each_turn ?? false;
+  const connectLabel = trial.state === 'stopped' ? 'Stopped'
+    : trial.state === 'complete' ? 'Complete'
+    : trial.state === 'error' ? 'Error'
+    : trial.state === 'stopping' ? 'Stopping…'
+    : trial.connection === 'reconnecting' ? 'Reconnecting…'
+    : trial.connection === 'connecting' ? 'Connecting…'
+    : !trial.isConnected && trial.sessionId ? 'Disconnected'
+    : trial.state === 'awaiting_user_input' ? 'Awaiting feedback'
+    : trial.state === 'loading_config' ? 'Loading configuration'
+    : isRunning ? 'Running' : 'Ready';
+
+  async function chooseConfig(path: string) {
+    const loaded = await loadConfig(path);
+    if (loaded) {
+      setEdits({});
+      setFormError('');
+      setInitializationError('');
+    }
+    return loaded;
+  }
+
+  async function startConfiguredTrial() {
+    if (!trial.configPath) return;
+    setFormError('');
+    try {
+      if (await startTrial({config_path: trial.configPath, ...formOverrides(edits)})) setEdits({});
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : 'Check the trial settings.');
+    }
+  }
 
   // Drag handler for resizable split
   const [isDragging, setIsDragging] = useState(false);
@@ -150,51 +206,28 @@ function App() {
             <ConfigStartControl
               state={trial.state}
               configPath={trial.configPath}
-              error={trial.error}
-              loadConfig={trial.loadConfig}
-              startTrial={trial.startTrial}
+              error={formError || initializationError || trial.error}
+              loadConfig={chooseConfig}
+              startTrial={startConfiguredTrial}
               stopTrial={trial.stopTrial}
+              canStop={Boolean(trial.sessionId)}
               reset={trial.reset}
-              model={model}
-              serverUrl={serverUrl}
-              temperature={temperature}
-              awaitUserInput={awaitUserInput}
             />
           </div>
 
           {/* Right side: model selector + status + settings */}
           <div className="flex items-center gap-3 flex-shrink-0">
-            {/* Model selector — always visible */}
-            <select
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              disabled={isRunning}
-              className="appearance-none pl-3 pr-7 py-1.5 bg-surface-sunken border border-surface-border rounded-md text-xs font-display text-text-primary focus:outline-none focus:ring-1 focus:ring-accent/40 focus:border-accent/40 disabled:opacity-40 transition-all cursor-pointer"
-            >
-              <optgroup label="Google">
-                <option value="google/gemini-3.1-pro-preview">Gemini 3.1 Pro Preview</option>
-                <option value="google/gemini-3.1-pro">Gemini 3.1 Pro</option>
-                <option value="google/gemini-2.5-flash-lite">Gemini 2.5 Flash Lite</option>
-              </optgroup>
-              <optgroup label="Anthropic">
-                <option value="anthropic/claude-opus-4-5">Claude Opus 4.5</option>
-                <option value="anthropic/claude-sonnet-4">Claude Sonnet 4</option>
-                <option value="anthropic/claude-haiku-4-5">Claude Haiku 4.5</option>
-              </optgroup>
-              <optgroup label="OpenAI">
-                <option value="openai/gpt-5.2">GPT 5.2</option>
-                <option value="openai/gpt-5.1">GPT 5.1</option>
-                <option value="openai/gpt-5.1-codex">GPT 5.1 Codex</option>
-                <option value="openai/o4-mini">O4 Mini</option>
-                <option value="openai/o1">O1</option>
-              </optgroup>
-              <optgroup label="Open Source">
-                <option value="deepseek/deepseek-v3-0324">DeepSeek V3</option>
-                <option value="deepseek/deepseek-r1-0528">DeepSeek R1</option>
-                <option value="qwen/qwen-235b-a22b">Qwen 235B</option>
-                <option value="moonshotai/kimi-k2-instruct">Kimi K2</option>
-              </optgroup>
-            </select>
+            <input
+              aria-label="Model" list="model-options"
+              value={edits.model ?? trial.settings.model ?? ''}
+              placeholder="Model from configuration"
+              onChange={event => changeEdit('model', event.target.value)}
+              disabled={isBusy}
+              className="w-48 px-3 py-1.5 bg-surface-sunken border border-surface-border rounded-md text-xs text-text-primary disabled:opacity-40"
+            />
+            <datalist id="model-options">
+              {modelOptions.map(name => <option key={name} value={name}/>)}
+            </datalist>
 
             {/* Status indicator */}
             <div className="flex items-center gap-2 px-3 py-1.5 rounded-md bg-surface-overlay border border-surface-border">
@@ -205,8 +238,9 @@ function App() {
                     : 'bg-nv-green'
                   : 'bg-text-tertiary'
               }`} />
-              <span className="text-xs text-text-secondary font-display font-medium tracking-wide">
-                {isRunning ? 'Running' : trial.isConnected ? 'Ready' : 'Offline'}
+              <span role="status" aria-label="Trial connection status"
+                className="text-xs text-text-secondary font-display font-medium tracking-wide">
+                {connectLabel}
               </span>
               {isRunning && <div className="w-12 h-0.5 rounded-full bg-accent/30 overflow-hidden"><div className="h-full w-1/2 bg-accent rounded-full animate-[slideIn_1s_ease-in-out_infinite_alternate]" /></div>}
             </div>
@@ -244,73 +278,39 @@ function App() {
                     </svg>
                   </button>
                 </div>
-                <div className="p-5 space-y-5">
-                  {/* Server URL */}
-                  <div>
-                    <label htmlFor="settings-server-url" className="block text-xs font-display font-medium text-text-secondary mb-1.5 tracking-wide uppercase">Server URL</label>
+                <div className="max-h-[65dvh] overflow-y-auto p-5 space-y-4">
+                  {fields.map(([label, key, type]) => <div key={key}>
+                    <label htmlFor={'settings-' + key} className="block text-xs text-text-secondary mb-1.5">
+                      {label}
+                    </label>
                     <input
-                      id="settings-server-url"
-                      type="text"
-                      value={serverUrl}
-                      onChange={(e) => setServerUrl(e.target.value)}
-                      disabled={isRunning}
-                      className="w-full px-3 py-2 bg-surface-sunken border border-surface-border rounded-md text-sm text-text-primary font-mono placeholder-text-tertiary focus:outline-none focus:ring-1 focus:ring-accent/40 focus:border-accent/40 disabled:opacity-40 transition-all"
+                      id={'settings-' + key}
+                      type={type}
+                      value={edits[key] ?? trial.settings[key] ?? ''}
+                      onChange={event => changeEdit(key, event.target.value)}
+                      disabled={isBusy}
+                      min={type === 'number' ? (key === 'temperature' ? 0 : 1) : undefined}
+                      step={key === 'temperature' ? 'any' : 1}
+                      className="w-full px-3 py-2 bg-surface-sunken border border-surface-border rounded-md text-sm text-text-primary font-mono disabled:opacity-40"
                     />
-                  </div>
-
-                  {/* Temperature */}
-                  <div>
-                    <label htmlFor="settings-temperature" className="block text-xs font-display font-medium text-text-secondary mb-1.5 tracking-wide uppercase">Temperature</label>
-                    <input
-                      id="settings-temperature"
-                      type="number"
-                      value={temperature}
-                      onChange={(e) => setTemperature(parseFloat(e.target.value) || 0)}
-                      disabled={isRunning}
-                      min="0"
-                      max="2"
-                      step="0.1"
-                      className="w-24 px-3 py-2 bg-surface-sunken border border-surface-border rounded-md text-sm text-text-primary font-mono focus:outline-none focus:ring-1 focus:ring-accent/40 focus:border-accent/40 disabled:opacity-40 transition-all"
-                    />
-                  </div>
-
-                  {/* Execution Timeout */}
-                  <div>
-                    <label htmlFor="settings-timeout" className="block text-xs font-medium font-display text-text-secondary mb-1.5 tracking-wide uppercase">Execution Timeout (s)</label>
-                    <input
-                      id="settings-timeout"
-                      type="number"
-                      value={executionTimeout}
-                      onChange={(e) => setExecutionTimeout(parseInt(e.target.value) || 180)}
-                      disabled={isRunning}
-                      min="30"
-                      max="600"
-                      step="30"
-                      className="w-24 px-3 py-2 bg-surface-sunken border border-surface-border rounded-md text-sm text-text-primary font-mono focus:outline-none focus:ring-1 focus:ring-accent/40 focus:border-accent/40 disabled:opacity-40 transition-all"
-                    />
-                  </div>
-
-                  {/* Pause each turn */}
-                  <label className="flex items-center gap-2.5 cursor-pointer group py-1">
-                    <div className="relative">
-                      <input
-                        type="checkbox"
-                        checked={awaitUserInput}
-                        onChange={(e) => {
-                          const newValue = e.target.checked;
-                          setAwaitUserInput(newValue);
-                          if (isRunning) {
-                            trial.updateSettings({ await_user_input_each_turn: newValue });
-                          }
-                        }}
-                        className="sr-only peer"
-                      />
-                      <div className="w-8 h-4.5 bg-surface-border rounded-full peer-checked:bg-accent/80 transition-colors" />
-                      <div className="absolute top-0.5 left-0.5 w-3.5 h-3.5 bg-text-secondary rounded-full peer-checked:translate-x-3.5 peer-checked:bg-white transition-all" />
-                    </div>
-                    <span className="text-sm font-display text-text-secondary group-hover:text-text-primary transition-colors">
-                      Pause each turn for feedback
-                    </span>
+                  </div>)}
+                  {([
+                    ['Send camera frames to the model', 'use_visual_feedback'],
+                    ['Compare images with a vision model', 'use_img_differencing'],
+                  ] as const).map(([label, key]) => <label className="flex items-center gap-2 text-sm" key={key}>
+                    <input type="checkbox" checked={edits[key] ?? trial.settings[key] ?? false}
+                      disabled={isBusy} onChange={event => changeEdit(key, event.target.checked)}/>
+                    {label}
+                  </label>)}
+                  <label className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={awaitUserInput}
+                      disabled={isBusy && (!isRunning || !trial.isConnected)}
+                      onChange={event => {
+                        const paused = event.target.checked;
+                        if (isRunning) trial.updateSettings(paused);
+                        else changeEdit('await_user_input_each_turn', paused);
+                      }}/>
+                    Pause each turn for feedback
                   </label>
                 </div>
               </div>
@@ -335,6 +335,7 @@ function App() {
             state={trial.state}
             onSendMessage={trial.injectPrompt}
             onResume={trial.resumeTrial}
+            connected={trial.isConnected}
             taskPrompt={trial.taskPrompt}
           />
         </div>
@@ -365,7 +366,9 @@ function App() {
           className="flex flex-col bg-surface-raised overflow-hidden"
           style={{ width: `${100 - splitPercent}%` }}
         >
-          <VisualizationPanel trialState={trial.state} />
+          <VisualizationPanel key={trial.sessionId ?? trial.configPath ?? ''} trialState={trial.state}
+            connected={trial.isConnected} capabilities={trial.capabilities} camera={trial.camera}
+            cameraUnavailable={trial.cameraUnavailable}/>
         </div>
       </main>
     </div>

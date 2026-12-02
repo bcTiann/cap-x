@@ -20,6 +20,7 @@ from capx.utils.camera_utils import obs_get_rgb
 
 from .grasp_quality import candidate_tcp_positions, rank_grasps
 from .left_motion import Tron2LeftMotionApi, _quat_wxyz_to_rotmat
+from .tool_observation import observe_tool, record_feedback
 
 # Distance from the CGN gripper base to its predicted contact midpoint
 # (ContactGraspNet.build_6d_grasp, for this checkpoint's center_to_tip=0).
@@ -120,6 +121,7 @@ class Tron2ControlCgnOnlyApi(Tron2LeftMotionApi):
 
     # ----------------------- Public Vision APIs -----------------------
 
+    @observe_tool
     def get_object_pose(
         self,
         object_name: str,
@@ -140,6 +142,7 @@ class Tron2ControlCgnOnlyApi(Tron2LeftMotionApi):
         """
         t0 = time.time()
         rgb, depth_2d, intrinsics, pose_mat = self._get_primary_cam_obs()
+        record_feedback("rgb_capture", camera="robot0_robotview", image=rgb)
         mask, score = self._segment_best_mask(rgb, object_name)
         points_cam = self._masked_points_cam(depth_2d, intrinsics, mask)
         pcd = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(points_cam))
@@ -153,6 +156,7 @@ class Tron2ControlCgnOnlyApi(Tron2LeftMotionApi):
             f"[TRON2 get_object_pose] '{object_name}' score={score:.3f}, "
             f"pos_base={np.round(pos_base, 4)}, extent={np.round(extent, 4)} ({time.time()-t0:.2f}s)"
         )
+        record_feedback("object_geometry", sam3_score=score, extent_m=extent, frame="base_Link")
         return pos_base, quat_wxyz, (extent if return_bbox_extent else None)
 
     def _proposals(self, cameras, object_points):
@@ -192,7 +196,9 @@ class Tron2ControlCgnOnlyApi(Tron2LeftMotionApi):
             cam = self._env._get_camera_obs(name)
             depth = cam["images"]["depth"][:, :, 0]
             intrinsics, camera_pose = cam["intrinsics"], cam["pose_mat"]
-            mask, score = self._segment_best_mask(cam["images"]["rgb"], object_name)
+            rgb = cam["images"]["rgb"]
+            record_feedback("rgb_capture", camera=name, image=rgb)
+            mask, score = self._segment_best_mask(rgb, object_name)
             cameras[name] = depth, intrinsics, camera_pose, mask
             points = self._masked_points_cam(depth, intrinsics, mask)
             object_clouds.append(points @ camera_pose[:3, :3].T + camera_pose[:3, 3])
@@ -212,6 +218,7 @@ class Tron2ControlCgnOnlyApi(Tron2LeftMotionApi):
         for name, camera_pose, grasps, scores in self._proposals(cameras, object_points):
             yield name, camera_pose, grasps, scores, object_points, table_z
 
+    @observe_tool
     def sample_grasp_pose(
         self, object_name: str, candidate_rank: int | None = None, *, jaw_branch: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -290,13 +297,17 @@ class Tron2ControlCgnOnlyApi(Tron2LeftMotionApi):
             print(f"[CGN-only] candidate_rank={rank} rank_score={best_quality[i]:.5f} "
                   f"jaw_score={quality[i, branch]:.5f}")
             print(f"[CGN-only] raw_camera_grasp={raw[i].tolist()} camera_to_base={camera_pose.tolist()}")
+            record_feedback("grasp_selection", camera=name, rank=rank, candidate_index=i,
+                            candidate_score=scores[i], jaw_branch=branch)
             return p, q
         raise RuntimeError(f"No rankable CGN candidate at rank {rank}")
 
+    @observe_tool
     def home_pose(self) -> None:
         """Move both arms to the safe raised ready pose via official MoveJ and open both grippers."""
         self._env.move_home()
 
+    @observe_tool
     def goto_pose_right(
         self,
         pos: list[float] | np.ndarray,
@@ -321,22 +332,31 @@ class Tron2ControlCgnOnlyApi(Tron2LeftMotionApi):
                 right_pos=waypoint, right_quat_wxyz=quat, duration_sec=duration_sec,
                 report_joint_limit=True,
             )
+            record_feedback("controller_dispatch", side="right", backend="movep", result=result)
             if result.get("result") != "success":
                 return False
         return True
 
+    @observe_tool
     def open_gripper_left(self) -> None:
         """Open the left parallel gripper fully (~7.5 cm)."""
         self._env.set_gripper("left", 1.0)
+        record_feedback("gripper_command", side="left", opening_fraction=1.0)
 
+    @observe_tool
     def close_gripper_left(self) -> None:
         """Close the left parallel gripper smoothly to clamp an object."""
         self._env.set_gripper("left", 0.0)
+        record_feedback("gripper_command", side="left", opening_fraction=0.0)
 
+    @observe_tool
     def open_gripper_right(self) -> None:
         """Open the right parallel gripper fully (~7.5 cm)."""
         self._env.set_gripper("right", 1.0)
+        record_feedback("gripper_command", side="right", opening_fraction=1.0)
 
+    @observe_tool
     def close_gripper_right(self) -> None:
         """Close the right parallel gripper smoothly to clamp an object."""
         self._env.set_gripper("right", 0.0)
+        record_feedback("gripper_command", side="right", opening_fraction=0.0)

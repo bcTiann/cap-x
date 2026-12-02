@@ -21,8 +21,7 @@ import uvicorn
 from PIL import Image
 
 from capx.envs.configs.instantiate import instantiate
-from capx.envs.configs.loader import DictLoader
-from capx.utils.experiment_paths import experiments_root
+from capx.utils.trial_config import programmatic_overrides, resolve_trial_config
 
 # Re-export LLM client symbols for backward compatibility
 from capx.llm.client import (  # noqa: F401
@@ -79,94 +78,16 @@ def run_server_proc(api_cfg) -> multiprocessing.Process:
     return proc
 
 
-def _load_config(args: LaunchArgs) -> tuple[Any, dict[str, Any], list]:
-    """Load YAML configuration and merge with command-line arguments.
-
-    Args:
-        args: Command-line arguments
-
-    Returns:
-        Tuple of (env_factory, merged_config_dict)
-        - env_factory: Dict with _target_ for instantiating the environment
-        - merged_config_dict: Execution config with CLI overrides applied
-    """
-    config_path = os.path.expanduser(args.config_path)
-    configs_dict = DictLoader.load([config_path])
-
-    # Extract environment factory (don't instantiate yet - that happens per worker)
-    if "env" not in configs_dict:
-        raise ValueError(
-            f"YAML config {config_path} must contain 'env' key with environment configuration"
-        )
-    env_factory = configs_dict["env"]
-
-    api_servers = configs_dict.get("api_servers", None)
-
-    # Merge server URLs and VDM model settings from YAML into args
-    # (CLI args take priority; YAML fills in when CLI uses defaults)
-    _CLI_DEFAULTS = {
-        "server_url": "http://127.0.0.1:8110/chat/completions",
-        "visual_differencing_model": "google/gemini-3.1-pro-preview",
-        "visual_differencing_model_server_url": "http://127.0.0.1:8110/chat/completions",
-        "visual_differencing_model_api_key": None,
-    }
-    for field, cli_default in _CLI_DEFAULTS.items():
-        current_value = getattr(args, field, cli_default)
-        if current_value == cli_default and field in configs_dict:
-            setattr(args, field, configs_dict[field])
-
-    output_dir = args.output_dir
-    if output_dir is None:
-        output_dir = configs_dict.get("output_dir")
-        if output_dir:
-            configured_path = Path(output_dir)
-            if configured_path.parts[:1] == ("outputs",):
-                output_dir = str(experiments_root().joinpath(*configured_path.parts[1:]))
-
-    # Build merged config dict (CLI args override YAML)
-    merged_config = {
-        "total_trials": args.total_trials
-        if args.total_trials is not None
-        else configs_dict.get("trials", 10),
-        "num_workers": args.num_workers
-        if args.num_workers is not None
-        else configs_dict.get("num_workers", 1),
-        "record_video": args.record_video
-        if args.record_video is not None
-        else configs_dict.get("record_video", False),
-        "output_dir": output_dir,
-        "use_oracle_code": args.use_oracle_code
-        if args.use_oracle_code is not None
-        else configs_dict.get("use_oracle_code", False),
-        "resume_idx": configs_dict.get("resume_idx", None),
-        "use_visual_feedback": args.use_visual_feedback
-        if args.use_visual_feedback is not None
-        else configs_dict.get("use_visual_feedback", False),
-        "use_img_differencing": args.use_img_differencing
-        if args.use_img_differencing is not None
-        else configs_dict.get("use_img_differencing", False),
-        "use_parallel_ensemble": args.use_parallel_ensemble
-        if args.use_parallel_ensemble is not None
-        else configs_dict.get("use_parallel_ensemble", False),
-        "use_video_differencing": args.use_video_differencing
-        if args.use_video_differencing is not None
-        else configs_dict.get("use_video_differencing", False),
-        "use_wrist_camera": args.use_wrist_camera
-        if args.use_wrist_camera is not None
-        else configs_dict.get("use_wrist_camera", False),
-        "use_multimodel": args.use_multimodel
-        if args.use_multimodel is not None
-        else configs_dict.get("use_multimodel", False),
-        "web_ui": getattr(args, "web_ui", None)
-        if getattr(args, "web_ui", None) is not None
-        else configs_dict.get("web_ui", False),
-        "web_ui_port": getattr(args, "web_ui_port", None)
-        if getattr(args, "web_ui_port", None) is not None
-        else configs_dict.get("web_ui_port", 8200),
-        "save_multiturn_prompts": configs_dict.get("save_multiturn_prompts", False),
-    }
-
-    return env_factory, merged_config, api_servers
+def _load_config(args: LaunchArgs) -> tuple[Any, dict[str, Any], list | None]:
+    """Resolve YAML with overrides for existing programmatic launch callers."""
+    trial = resolve_trial_config(args.config_path, cli_overrides=programmatic_overrides(args))
+    for field in (
+        "model", "server_url", "temperature", "max_tokens", "reasoning_effort", "api_key",
+        "visual_differencing_model", "visual_differencing_model_server_url",
+        "visual_differencing_model_api_key", "use_legacy_multi_turn_decision_prompt", "debug",
+    ):
+        setattr(args, field, getattr(trial.args, field))
+    return trial.env_factory, trial.config, trial.api_servers
 
 
 def _extract_code(content: str) -> list[str]:

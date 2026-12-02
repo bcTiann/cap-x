@@ -10,6 +10,7 @@ import numpy as np
 from capx.integrations.tron2.official_client import HORIZONTAL_GRASP_QUAT_WXYZ
 
 from .left_motion import Tron2LeftMotionApi
+from .tool_observation import observe_tool, record_feedback
 
 
 class Tron2ControlPrivilegedApi(Tron2LeftMotionApi):
@@ -28,10 +29,12 @@ class Tron2ControlPrivilegedApi(Tron2LeftMotionApi):
             "close_gripper_right": self.close_gripper_right,
         }
 
+    @observe_tool
     def home_pose(self) -> None:
         """Move both arms to the safe raised ready pose and open both grippers."""
         self._env.move_home()
 
+    @observe_tool
     def get_red_cube_pos(self) -> np.ndarray:
         """Get the red cube's 3D center position [x, y, z] (meters) in base_Link frame.
 
@@ -41,6 +44,7 @@ class Tron2ControlPrivilegedApi(Tron2LeftMotionApi):
         obs = self._env.get_observation()
         return np.asarray(obs["red_cube_pos_base"], dtype=np.float64)
 
+    @observe_tool
     def goto_pose_right(
         self,
         pos: list[float] | np.ndarray,
@@ -58,20 +62,29 @@ class Tron2ControlPrivilegedApi(Tron2LeftMotionApi):
         response = self._env.move_arms_pose(
             right_pos=pos, right_quat_wxyz=quat, duration_sec=duration_sec, report_joint_limit=True,
         )
+        record_feedback("controller_dispatch", side="right", backend="movep", result=response)
         return response.get("result") == "success"
 
+    @observe_tool
     def open_gripper_left(self) -> None:
         """Open the left parallel gripper fully (~7.5 cm)."""
         self._env.set_gripper("left", 1.0)
+        record_feedback("gripper_command", side="left", opening_fraction=1.0)
 
+    @observe_tool
     def close_gripper_left(self) -> None:
         """Close the left parallel gripper smoothly to clamp an object."""
         self._env.set_gripper("left", 0.0)
+        record_feedback("gripper_command", side="left", opening_fraction=0.0)
 
+    @observe_tool
     def open_gripper_right(self) -> None:
         """Open the right parallel gripper fully (~7.5 cm)."""
         self._env.set_gripper("right", 1.0)
+        record_feedback("gripper_command", side="right", opening_fraction=1.0)
 
+    @observe_tool
     def close_gripper_right(self) -> None:
         """Close the right parallel gripper smoothly to clamp an object."""
         self._env.set_gripper("right", 0.0)
+        record_feedback("gripper_command", side="right", opening_fraction=0.0)

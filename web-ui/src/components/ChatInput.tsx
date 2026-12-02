@@ -1,8 +1,8 @@
 import { useState, useRef, useEffect, KeyboardEvent } from 'react';
 
 interface ChatInputProps {
-  onSend: (text: string) => void;
-  onSkip: () => void;
+  onSend: (text: string) => boolean;
+  onSkip: () => boolean;
   disabled?: boolean;
   placeholder?: string;
 }
@@ -24,8 +24,7 @@ export function ChatInput({ onSend, onSkip, disabled, placeholder }: ChatInputPr
   const handleSubmit = () => {
     const trimmed = text.trim();
     if (trimmed) {
-      onSend(trimmed);
-      setText('');
+      if (onSend(trimmed)) setText('');
     } else {
       // Empty submit = skip/continue
       onSkip();
