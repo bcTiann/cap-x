@@ -23,14 +23,14 @@ type AuxiliaryEntry = EntryBase & {kind: 'phase' | 'status' | 'log' | 'observati
 export type TimelineEntry = ModelEntry | ExecutionEntry | AuxiliaryEntry;
 export type TimelineGroup = {key: string; round?: number; phase?: EvaluationPhase; entries: TimelineEntry[]};
 
-const simulation: Source = {id: 'simulation', label: 'Simulation'};
-const evaluation: Source = {id: 'evaluation', label: 'Evaluation'};
+const simulation: Source = {id: 'simulation', label: '仿真'};
+const evaluation: Source = {id: 'evaluation', label: '评测'};
 const phaseLabels: Record<EvaluationPhase, string> = {
-  initial_observation: 'Initial observation',
-  coding: 'Code generation',
-  execution: 'Code execution',
-  visual_feedback: 'Visual feedback',
-  preflight: 'Preflight',
+  initial_observation: '初始观察',
+  coding: '代码生成',
+  execution: '代码执行',
+  visual_feedback: '视觉反馈',
+  preflight: '启动检查',
 };
 
 export function phaseLabel(phase?: EvaluationPhase) {
@@ -38,9 +38,9 @@ export function phaseLabel(phase?: EvaluationPhase) {
 }
 
 export function purposeLabel(purpose?: string) {
-  if (purpose === 'coding') return 'Code generation';
-  if (purpose === 'visual_differencing') return 'Visual comparison';
-  if (purpose === 'vision_probe') return 'Vision check';
+  if (purpose === 'coding') return '代码生成';
+  if (purpose === 'visual_differencing') return '视觉对比';
+  if (purpose === 'vision_probe') return '视觉检查';
   return purpose;
 }
 
@@ -65,7 +65,7 @@ function sourceFor(name?: string): Source {
   if (lower === 'openai') return {id: 'openai', label: 'OpenAI'};
   if (lower === 'anthropic') return {id: 'anthropic', label: 'Anthropic'};
   if (lower === 'google') return {id: 'google', label: 'Google'};
-  return name && lower ? {id: lower, label: name} : {id: 'unknown', label: 'Unknown source'};
+  return name && lower ? {id: lower, label: name} : {id: 'unknown', label: '未知来源'};
 }
 
 function recordedModel(event: ModelEvent) {

@@ -67,7 +67,7 @@ await withChrome({chromePath, output}, async ({cdp, evaluate, screenshot}) => {
     const url = new URL(base);
     url.searchParams.set('attempt', id);
     await cdp('Page.navigate', {url: url.href});
-    await waitFor(() => evaluate(`document.querySelector('[aria-label="Experiment attempt"]')?.value ===
+    await waitFor(() => evaluate(`document.querySelector('[aria-label="选择试次"]')?.value ===
       ${JSON.stringify(id)}`), 'selected attempt ' + id);
   }
   const cardFor = step => `Array.from(document.querySelectorAll('[data-step-id]'))
@@ -76,7 +76,7 @@ await withChrome({chromePath, output}, async ({cdp, evaluate, screenshot}) => {
     const card = cardFor(step);
     await waitFor(() => evaluate(`${card}?.dataset.toolStatus === ${JSON.stringify(step.status)}`), step.tool_name);
     const button = `Array.from(${card}?.closest('article')?.querySelectorAll('button') ?? []).find(
-      button => button.textContent.includes('Execution Details'))`;
+      button => button.textContent.includes('执行详情'))`;
     await evaluate(`(() => { const control = ${button}; control.setAttribute('data-tested-details', 'true');
       control.click(); })()`);
     await waitFor(async () => !(await evaluate(`Boolean(${card})`)), 'collapsed tool details');
@@ -103,7 +103,7 @@ await withChrome({chromePath, output}, async ({cdp, evaluate, screenshot}) => {
       && images.map(img => img.getAttribute('src')); })()`), 'tool attachments');
   assert.deepEqual(images, inspected.images);
   const recordingButton = `Array.from(document.querySelectorAll('button'))
-    .find(button => button.textContent === 'Play recording')`;
+    .find(button => button.textContent === '播放录像')`;
   await waitFor(() => evaluate(`Boolean(document.querySelector('video') || ${recordingButton})`),
     'recording control after event pagination');
   await evaluate(`${recordingButton}?.click()`);

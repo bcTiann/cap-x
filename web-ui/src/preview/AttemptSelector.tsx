@@ -15,19 +15,19 @@ export function AttemptSelector({attempts, selected, scope, search, error, onCho
     batches.set(attempt.batchId, rows);
   }
   return <div className="flex flex-wrap items-center gap-2 border-b border-surface-border px-3 py-2.5 md:px-5">
-    <select aria-label="Experiment scope" className={control} value={scope}
+    <select aria-label="试次范围" className={control} value={scope}
       onChange={event => onScope(event.target.value as AttemptScope)}>
       <option value="all">全部试次</option><option value="current">当前运行</option><option value="history">历史记录</option>
     </select>
-    <input aria-label="Search experiments" className={control + ' min-w-0 flex-1 md:flex-none'} placeholder="搜索批次、任务或模型"
+    <input aria-label="搜索实验" className={control + ' min-w-0 flex-1 md:flex-none'} placeholder="搜索批次、任务或模型"
       value={search} onChange={event => onSearch(event.target.value)}/>
-    <select aria-label="Experiment attempt" className={control + ' w-full min-w-0 truncate md:w-auto'}
+    <select aria-label="选择试次" className={control + ' w-full min-w-0 truncate md:w-auto'}
       value={attempts.some(attempt => attempt.attemptId === selected) ? selected : ''}
       onChange={event => onChoose(event.target.value)}>
       <option value="" disabled>选择试次</option>
       {[...batches].map(([batch, rows]) => <optgroup key={batch} label={rows[0].batchLabel ?? batch}>
         {rows.map(attempt => <option key={attempt.attemptId} value={attempt.attemptId}>
-          {attempt.task} · {attempt.profile}{attempt.seed == null ? '' : ' · seed ' + attempt.seed}
+          {attempt.task} · {attempt.profile}{attempt.seed == null ? '' : ' · 种子 ' + attempt.seed}
           {' · ' + attempt.attemptId.split(':').at(-1)}
         </option>)}
       </optgroup>)}

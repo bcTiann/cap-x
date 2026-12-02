@@ -16,7 +16,7 @@ export function ResultSummary({attempt, metrics, duration}: {attempt: Attempt; m
     </div>;
   }
 
-  return <section aria-label="Trial summary" className="border-b border-surface-border bg-surface-raised/40 px-3 py-2.5 md:px-5">
+  return <section aria-label="试次摘要" className="border-b border-surface-border bg-surface-raised/40 px-3 py-2.5 md:px-5">
     <p className="mb-2 break-words text-xs text-text-secondary">{attempt.task} · {attempt.robot} · {attempt.model}</p>
     <dl className="grid grid-cols-3 gap-x-4 gap-y-2 sm:flex sm:flex-wrap sm:gap-x-8">
       {primary.slice(0, 2).map(metric => item(metric))}
@@ -26,7 +26,7 @@ export function ResultSummary({attempt, metrics, duration}: {attempt: Attempt; m
       </div>
       {primary.slice(2).map(metric => item(metric))}
     </dl>
-    {additional.length > 0 && <details aria-label="Recorded metrics" className="mt-2 text-sm">
+    {additional.length > 0 && <details aria-label="已记录指标" className="mt-2 text-sm">
       <summary className="text-accent">更多指标</summary>
       <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-4 lg:grid-cols-6">
         {additional.map(metric => item(metric, true))}

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {resolveAttempt, visibleAttempts} from '../src/preview/attempts.ts';
+import {resolveAttempt, stateLabel, statusDetailLabel, visibleAttempts} from '../src/preview/attempts.ts';
 import {readEventPage} from '../src/preview/eventCursor.ts';
 import {displayMetric, mainMetrics} from '../src/preview/metrics.ts';
 
@@ -18,6 +18,8 @@ test('refreshing the retry id preserves the selected attempt and old aliases pre
   assert.equal(resolveAttempt(rows, first.attemptId, null), first.attemptId);
   assert.deepEqual(visibleAttempts(rows, 'current', 'stack'), [rows[1]]);
   assert.deepEqual(visibleAttempts(rows, 'history', 'attempt-001'), [rows[0]]);
+  assert.deepEqual(visibleAttempts(rows, 'all', '运行中'), [rows[1]]);
+  assert.deepEqual(visibleAttempts(rows, 'all', 'running'), [rows[1]]);
 });
 
 test('a late response for a previous attempt cannot append events or advance the next cursor', () => {
@@ -39,4 +41,12 @@ test('score zero and false outcomes stay meaningful and unknown metrics are show
   assert.equal(displayMetric({key: 'custom', value: 15}).unit, '单位未知');
   assert.equal(displayMetric({key: 'custom', value: null, unit: 'Hz'}).value, '未知');
   assert.deepEqual(mainMetrics([]).map(metric => metric.value), [null, null]);
+});
+
+test('localizes known attempt details without editing worker evidence', () => {
+  assert.equal(stateLabel('complete'), '已完成');
+  assert.equal(statusDetailLabel('Evaluation complete.'), '评测已完成。');
+  assert.equal(statusDetailLabel('Evaluation worker exited with status -9.'), '评测进程已退出，退出码为 -9。');
+  const raw = 'Worker timed out at TryMove(x=31).';
+  assert.equal(statusDetailLabel(raw), raw);
 });

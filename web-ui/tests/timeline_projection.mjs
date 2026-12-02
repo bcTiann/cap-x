@@ -45,7 +45,7 @@ test('uses actual other provider and model names and leaves uncertain legacy rou
   assert.deepEqual(timeline.groups.map(({round, phase}) => [round, phase]),
     [[undefined, undefined], [undefined, 'preflight'], [2, undefined], [undefined, undefined]]);
   assert.deepEqual(timeline.sources.map(source => source.label),
-    ['Qwen', 'Codex', 'Anthropic', 'acme/custom-vlm', 'Unknown source']);
+    ['Qwen', 'Codex', 'Anthropic', 'acme/custom-vlm', '未知来源']);
   assert.equal(entries(projectTimeline([other, unclassified], 'anthropic'))[0].model, 'claude-sonnet');
   assert.equal(entries(timeline).at(-1).requestId, undefined);
 });

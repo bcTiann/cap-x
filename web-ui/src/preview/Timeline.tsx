@@ -4,8 +4,10 @@ import { CodeBlock } from '../components/CodeBlock';
 import { ExecutionDetailDropdown } from '../components/ExecutionDetailDropdown';
 import { ImageViewer } from '../components/ImageViewer';
 import { ThinkingSection } from '../components/ThinkingSection';
+import { stateLabel } from './attempts';
 import type { WebEvent } from './events';
 import { mediaURL } from './events';
+import { ModelReply } from './ModelReply';
 import type { ExecutionEntry, ModelEntry, TimelineEntry } from './timelineProjection';
 import { object, phaseLabel, projectTimeline, purposeLabel, replyText } from './timelineProjection';
 
@@ -50,17 +52,17 @@ function ModelCard({entry, active}: {entry: ModelEntry; active: boolean}) {
   return <>
     {entry.model && entry.model.toLowerCase() !== entry.source.id &&
       <p className="mb-1 break-words text-xs text-text-tertiary">{entry.model}</p>}
-    {request && <Raw label="Raw request" body={request.data.body}/>}
+    {request && <Raw label="原始请求" body={request.data.body}/>}
     {request && <div className="flex flex-wrap gap-2">
       {requestImages(request.data.body).map((image, i) =>
-        <ImageViewer key={i} src={image} className="max-h-24 max-w-full cursor-pointer" alt={'Request image ' + (i + 1)}/>)}
+        <ImageViewer key={i} src={image} className="max-h-24 max-w-full cursor-pointer" alt={'请求图片 ' + (i + 1)}/>)}
     </div>}
-    {reasoning && <ThinkingSection content={reasoning}/>}
-    {content && <pre className={'mt-2 text-text-primary ' + rawText}>{content}</pre>}
-    {active && !response && <p className="mt-2 text-xs text-text-tertiary">Waiting for response</p>}
+    {reasoning && <ThinkingSection content={reasoning} locale="zh-CN"/>}
+    {content && <ModelReply content={content}/>}
+    {active && !response && <p className="mt-2 text-xs text-text-tertiary">正在等待模型回复</p>}
     {response && <div className="mt-2 space-y-1">
-      {status != null && <p className="text-xs text-text-tertiary">{/^\d+$/.test(String(status)) ? 'HTTP ' + status : String(status).replaceAll('_', ' ')}</p>}
-      <Raw label="Raw response" body={response.data.body}/>
+      {status != null && <p className="text-xs text-text-tertiary">{/^\d+$/.test(String(status)) ? 'HTTP ' + status : stateLabel(String(status))}</p>}
+      <Raw label="原始回复" body={response.data.body}/>
     </div>}
   </>;
 }
@@ -77,13 +79,13 @@ function ExecutionCard({entry, attemptId, active}: {entry: ExecutionEntry; attem
     ),
   }));
   const diagnostics = output
-    ? [typeof output.sandbox_rc === 'number' ? 'Sandbox exit ' + output.sandbox_rc : null, output.error_type].filter(Boolean)
+    ? [typeof output.sandbox_rc === 'number' ? '沙箱退出码 ' + output.sandbox_rc : null, output.error_type].filter(Boolean)
     : [];
   return <>
-    {entry.start && <CodeBlock code={entry.start.data.code} collapsible/>}
+    {entry.start && <CodeBlock code={entry.start.data.code} locale="zh-CN" collapsible/>}
     {diagnostics.length > 0 && <p className="mt-2 text-sm text-text-secondary">{diagnostics.join(' · ')}</p>}
-    {output && <div className="mt-2"><Raw label="Execution output" body={output}/></div>}
-    <ExecutionDetailDropdown raw blockIndex={block - 1} isExecuting={!output && active} steps={steps}/>
+    {output && <div className="mt-2"><Raw label="执行输出" body={output}/></div>}
+    <ExecutionDetailDropdown locale="zh-CN" raw blockIndex={block - 1} isExecuting={!output && active} steps={steps}/>
   </>;
 }
 
@@ -92,15 +94,15 @@ function entryTitle(entry: TimelineEntry) {
     case 'model':
       return [entry.source.label, purposeLabel(entry.purpose) ?? phaseLabel(entry.phase)].filter(Boolean).join(' · ');
     case 'execution':
-      return entry.blockId ? 'Code block ' + entry.blockId : 'Code execution';
+      return entry.blockId ? '代码块 ' + entry.blockId : '代码执行';
     case 'phase':
-      return phaseLabel(entry.phase) ?? 'Evaluation phase';
+      return phaseLabel(entry.phase) ?? '评测阶段';
     case 'observation':
-      return 'Observation frame';
+      return '观察图';
     case 'status':
-      return 'Evaluation status';
+      return '评测状态';
     case 'log':
-      return entry.source.label + ' log';
+      return entry.source.label + '日志';
   }
 }
 
@@ -123,10 +125,10 @@ function TimelineCard({entry, attemptId, active}: {entry: TimelineEntry; attempt
     </div>
     {entry.kind === 'model' && <ModelCard entry={entry} active={active}/>}
     {entry.kind === 'execution' && <ExecutionCard entry={entry} attemptId={attemptId} active={active}/>}
-    {event?.kind === 'attempt.state' && <p className="text-sm text-text-secondary">{event.data.state.replaceAll('_', ' ')}</p>}
+    {event?.kind === 'attempt.state' && <p className="text-sm text-text-secondary">{stateLabel(event.data.state)}</p>}
     {event?.kind === 'log.message' && <pre className={rawText}>{event.data.text}</pre>}
     {event?.kind === 'observation.frame' && picture &&
-      <ImageViewer src={picture} alt={event.data.label ?? 'Saved simulation observation'} className="max-h-40 max-w-full cursor-pointer"/>}
+      <ImageViewer src={picture} alt={event.data.label ?? '已保存的仿真观察图'} className="max-h-40 max-w-full cursor-pointer"/>}
   </article>;
 }
 
@@ -147,11 +149,11 @@ export function Timeline({events, attemptId, active, error, className = '', styl
     pendingJump.current = false;
   }, [follow, shown]);
 
-  return <section aria-label="Event timeline" className={'flex min-h-0 min-w-0 flex-col ' + className} style={style}>
+  return <section aria-label="事件时间线" className={'flex min-h-0 min-w-0 flex-col ' + className} style={style}>
     <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-surface-border px-4 py-2">
-      <h2 className="text-sm font-semibold">Timeline</h2>
-      <select aria-label="Timeline source" className={control} value={source} onChange={e => setSource(e.target.value)}>
-        <option value="all">All sources</option>
+      <h2 className="text-sm font-semibold">时间线</h2>
+      <select aria-label="时间线来源" className={control} value={source} onChange={e => setSource(e.target.value)}>
+        <option value="all">全部来源</option>
         {live.sources.map(item => <option value={item.id} key={item.id}>{item.label}</option>)}
       </select>
       <label className="flex items-center gap-1.5 text-sm">
@@ -160,27 +162,27 @@ export function Timeline({events, attemptId, active, error, className = '', styl
           setFollow(enabled);
           setPausedAt(enabled ? undefined : live.lastSeq);
         }}/>
-        Follow latest
+        跟随最新
       </label>
       <label className="flex items-center gap-1.5 text-sm">
         <input type="checkbox" checked={showLogs} onChange={e => setShowLogs(e.target.checked)}/>
-        Raw simulator logs
+        原始仿真日志
       </label>
-      {hasNew && <button type="button" aria-label="Jump to latest" className={control + ' text-accent'} onClick={() => {
+      {hasNew && <button type="button" aria-label="跳到最新" className={control + ' text-accent'} onClick={() => {
         pendingJump.current = true;
         setPausedAt(live.lastSeq);
-      }}>New content · Jump to latest</button>}
+      }}>有新内容 · 跳到最新</button>}
     </div>
-    <div ref={scroll} aria-label="Timeline entries" className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+    <div ref={scroll} aria-label="时间线记录" className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
       {children}
       {error && <p role="alert" className="text-sm text-text-secondary">{error}</p>}
       {shown.groups.length === 0 && <p className="text-sm text-text-secondary">
-        {source === 'all' ? (active ? 'Waiting for timeline events.' : 'No timeline events available.') : 'No entries from this source.'}
+        {source === 'all' ? (active ? '正在等待时间线事件。' : '暂无时间线事件。') : '此来源暂无记录。'}
       </p>}
       {shown.groups.map(group => <section key={group.key} className="min-w-0 space-y-2"
         data-timeline-round={group.round ?? 'unknown'}>
         <h3 className="text-xs font-semibold text-text-secondary">
-          {group.round !== undefined ? 'Round ' + group.round : phaseLabel(group.phase) ?? 'Round unavailable'}
+          {group.round !== undefined ? `第 ${group.round} 轮` : phaseLabel(group.phase) ?? '轮次未知'}
         </h3>
         {group.entries.map(entry => <TimelineCard key={entry.key} entry={entry} attemptId={attemptId} active={active}/>)}
       </section>)}

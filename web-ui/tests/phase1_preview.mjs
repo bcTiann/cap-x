@@ -34,11 +34,11 @@ for (const [row, state, active] of [
 ]) assert.deepEqual([row?.state, row?.active], [state, active]);
 
 await withChrome({chromePath, output}, async ({cdp, evaluate, screenshot}) => {
-  const attempt = 'document.querySelector(\'select[aria-label="Experiment attempt"]\')';
-  const scope = 'document.querySelector(\'select[aria-label="Experiment scope"]\')';
-  const header = 'document.querySelector(\'[aria-label="Attempt elapsed"]\')?.textContent.trim()';
-  const timeline = 'document.querySelector(\'[aria-label="Event timeline"]\')';
-  const reward = 'document.querySelector(\'[aria-label="Trial summary"] [data-metric="reward"] dd\')';
+  const attempt = 'document.querySelector(\'select[aria-label="选择试次"]\')';
+  const scope = 'document.querySelector(\'select[aria-label="试次范围"]\')';
+  const header = 'document.querySelector(\'[aria-label="试次耗时"]\')?.textContent.trim()';
+  const timeline = 'document.querySelector(\'[aria-label="事件时间线"]\')';
+  const reward = 'document.querySelector(\'[aria-label="试次摘要"] [data-metric="reward"] dd\')';
   const optionValues = `Array.from(${attempt}.options, option => option.value)`;
   const selected = id => waitFor(() => evaluate(`${attempt}?.value === ${JSON.stringify(id)}`), id);
   async function openPage(key, value, id) {
@@ -59,9 +59,12 @@ await withChrome({chromePath, output}, async ({cdp, evaluate, screenshot}) => {
       input.dispatchEvent(new Event('change', {bubbles: true})); })()`);
     await waitFor(() => evaluate(`${selector}.value === ${encoded}`), value);
   }
+  const stateLabels = {
+    complete: '已完成', error: '出错', queued: '排队中', cancelled: '已取消', unknown: '状态未知',
+  };
   async function status(state) {
     const label = await waitFor(() => evaluate(header), 'status ' + state);
-    assert(label.startsWith(state + ' · '), label);
+    assert(label.startsWith((stateLabels[state] ?? state) + ' · '), label);
     return label;
   }
   await openPage('run', archiveAlias, archived.attemptId);
@@ -69,10 +72,10 @@ await withChrome({chromePath, output}, async ({cdp, evaluate, screenshot}) => {
   await reload(archived.attemptId);
   await waitFor(() => evaluate(`(() => {
     const headers = Array.from(${timeline}?.querySelectorAll('article summary') ?? [], node => node.textContent);
-    return ['Raw request', 'Raw response'].every(label => headers.includes(label)) && ${reward}?.textContent.trim() === '0';
+    return ['原始请求', '原始回复'].every(label => headers.includes(label)) && ${reward}?.textContent.trim() === '0';
   })()`), 'archived model dialogue and score', 60);
   await evaluate(`Array.from(document.querySelectorAll('button'))
-    .find(button => button.textContent === 'Play recording')?.click()`);
+    .find(button => button.textContent === '播放录像')?.click()`);
   const video = await waitFor(() => evaluate(`(() => { const video = document.querySelector('video');
     return video?.readyState >= 1 && video.videoWidth > 0 &&
       {seconds: video.duration, width: video.videoWidth, height: video.videoHeight}; })()`), 'archived video');
@@ -84,7 +87,7 @@ await withChrome({chromePath, output}, async ({cdp, evaluate, screenshot}) => {
   await screenshot('archive');
 
   await openPage('attempt', failed.attemptId, failed.attemptId);
-  await waitFor(() => evaluate(`${timeline}?.textContent.includes('Process exit code: 1')`), 'worker exit code');
+  await waitFor(() => evaluate(`${timeline}?.textContent.includes('进程退出码 1')`), 'worker exit code');
   const failedStatus = await status('error');
   assert.match(failedStatus, /\d+\.\d s$/);
   await sleep(1700);
@@ -112,7 +115,7 @@ await withChrome({chromePath, output}, async ({cdp, evaluate, screenshot}) => {
   await screenshot('cancelled-queue');
   await choose(attempt, unknownId);
   const unknownStatus = await status('unknown');
-  assert.match(unknownStatus, /Unknown elapsed time$/);
+  assert.match(unknownStatus, /耗时未知$/);
   await sleep(1600);
   assert.equal(await evaluate(header), unknownStatus);
 

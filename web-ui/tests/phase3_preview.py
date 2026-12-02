@@ -44,7 +44,7 @@ def frame(recorder, source, round_number):
     recorder.capture({"type": "frame", "round": round_number, "phase": "initial_observation"})
 
 
-def model_message(recorder, identifier, round_number, provider="qwen", purpose="coding"):
+def model_message(recorder, identifier, round_number, provider="qwen", purpose="coding", *, answer=None):
     fields = {
         "request_id": identifier, "round": round_number, "model": provider,
         "role": purpose, "purpose": purpose,
@@ -52,7 +52,7 @@ def model_message(recorder, identifier, round_number, provider="qwen", purpose="
     }
     request = {"messages": [{"role": "user", "content": identifier}]}
     recorder.capture({"type": "request", **fields, "body": request})
-    answer = f"{identifier}: fixture response"
+    answer = answer if answer is not None else f"{identifier}: fixture response"
     for part in ("fixture ", "response"):
         recorder.capture({"type": "delta", **fields, "content": part})
     recorder.capture({"type": "reply", **fields, "body": {"output_text": answer}})
@@ -100,7 +100,11 @@ def main():
         live.transition("running")
         frame(live.recorder, frames[0], 1)
         for round_number in range(1, 10):
-            model_message(live.recorder, f"read-{round_number}", round_number)
+            answer = (
+                "先读取对象位置。\n\n```python\npose = observe_object('red cube')\n```\n\n再检查抓取姿态。"
+                if round_number == 1 else None
+            )
+            model_message(live.recorder, f"read-{round_number}", round_number, answer=answer)
         model_message(live.recorder, "visual-model-same-qwen-address", 9, purpose="visual_differencing")
         model_message(live.recorder, "codex-review", 9, provider="codex", purpose="visual_differencing")
         live.recorder.emit("round.phase", round=9, phase="execution")

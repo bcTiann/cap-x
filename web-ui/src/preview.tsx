@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { AttemptMedia } from './preview/AttemptMedia';
 import type { MediaFrame, MediaVideo } from './preview/AttemptMedia';
 import { AttemptSelector } from './preview/AttemptSelector';
-import { getJson, isTerminal, resolveAttempt, stateLabel, visibleAttempts } from './preview/attempts';
+import { getJson, isTerminal, resolveAttempt, stateLabel, statusDetailLabel, visibleAttempts } from './preview/attempts';
 import type { Attempt, AttemptScope } from './preview/attempts';
 import type { Metric } from './preview/events';
 import { ResultSummary } from './preview/ResultSummary';
@@ -130,8 +130,8 @@ function AttemptView({attempt, split, onSplit}: {attempt: Attempt; split: number
   const duration = attemptTime(attempt, now);
   const setClamped = (value: number) => onSplit(Math.min(75, Math.max(25, value)));
   return <>
-    <div aria-label="Attempt elapsed" className="border-b border-surface-border px-3 py-1 text-xs tabular-nums text-text-secondary md:px-5">
-      {stateLabel(attempt.state)} · {duration || 'Unknown elapsed time'}
+    <div aria-label="试次耗时" className="border-b border-surface-border px-3 py-1 text-xs tabular-nums text-text-secondary md:px-5">
+      {stateLabel(attempt.state)} · {duration || '耗时未知'}
     </div>
     <ResultSummary attempt={attempt} metrics={metrics} duration={duration}/>
     <main data-layout="attempt-panes" className="preview-panes min-h-0 flex-1"
@@ -139,16 +139,16 @@ function AttemptView({attempt, split, onSplit}: {attempt: Attempt; split: number
       <Timeline events={events} attemptId={id} active={live} error={error}>
         {(failed || attempt.statusDetail || attempt.endedAt) && <div role="status"
           className="mb-3 rounded-lg border border-surface-border bg-surface-raised p-3 text-sm">
-          {failed && <p className="font-semibold">Attempt failed</p>}
-          {attempt.statusDetail && <p>{attempt.statusDetail}</p>}
+          {failed && <p className="font-semibold">试次失败</p>}
+          {attempt.statusDetail && <p>{statusDetailLabel(attempt.statusDetail)}</p>}
           {attempt.endedAt && Number.isFinite(Date.parse(attempt.endedAt)) && <p>
-            结束 <time dateTime={attempt.endedAt}>{new Date(attempt.endedAt).toLocaleString()}</time>
+            结束 <time dateTime={attempt.endedAt}>{new Date(attempt.endedAt).toLocaleString('zh-CN')}</time>
           </p>}
-          {failure?.exitCode !== undefined && <p>Process exit code: {failure.exitCode}</p>}
+          {failure?.exitCode !== undefined && <p>进程退出码 {failure.exitCode}</p>}
           {failure?.errorType && <p className="break-words font-mono">{failure.errorType} ({failure.source})</p>}
         </div>}
       </Timeline>
-      <div role="separator" aria-orientation="vertical" aria-label="Resize panels" aria-valuenow={split}
+      <div role="separator" aria-orientation="vertical" aria-label="调整面板大小" aria-valuenow={split}
         aria-valuemin={25} aria-valuemax={75} tabIndex={0}
         className="hidden touch-none cursor-col-resize bg-surface-border hover:bg-accent/40 md:block"
         onKeyDown={event => {
