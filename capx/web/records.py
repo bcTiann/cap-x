@@ -11,7 +11,7 @@ import tempfile
 import time
 from typing import Any, Literal, TypedDict
 
-from capx.web.tool_attachments import attachment_url, store_tool_images
+from capx.web.tool_attachments import DIRECTORY as ATTACHMENTS, attachment_url, store_snapshot, store_tool_images
 
 VERSION = 1
 DIRECTORY = "web-v1"
@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 EventKind = Literal[
     "attempt.state", "model.request", "model.delta", "model.response",
-    "camera.frame", "media.ready", "log.message", "execution.started", "execution.finished",
+    "camera.frame", "observation.frame", "media.ready", "log.message", "round.phase", "execution.started", "execution.finished",
     "tool.step", "metrics.recorded",
 ]
 
@@ -59,6 +59,7 @@ class AttemptRecorder:
         self.seq = 0
         self.last_frame = float("-inf")
         self.tool_updates = set()
+        self.observations = set()
         now = datetime.now(timezone.utc).isoformat()
         self.started_at = now if state == "running" else None
         self.running_since = self.started if self.started_at else None
@@ -90,14 +91,20 @@ class AttemptRecorder:
                 # The existing recorder has already written the latest JPEG.
                 now = time.monotonic()
                 if (self.attempt / "latest.jpg").is_file() and now - self.last_frame >= 1:
-                    self.emit("camera.frame", sourceId="simulation", asset="latest.jpg")
+                    frame = {"sourceId": "simulation", "asset": "latest.jpg"}
+                    if snapshot := store_snapshot(self.attempt, (self.attempt / "latest.jpg").read_bytes()):
+                        frame["snapshotAsset"] = snapshot
+                    frame.update({key: event[key] for key in ("round", "phase") if key in event})
+                    self.emit("camera.frame", **frame)
                     self.last_frame = now
             elif kind in ("request", "delta", "reply"):
                 mapping = {"request": "model.request", "delta": "model.delta", "reply": "model.response"}
+                if kind == "request":
+                    self._capture_observations(event)
                 self.emit(mapping[kind], **{k: v for k, v in event.items() if k != "type"})
             elif kind == "observation":
                 observed_kind = event.get("kind")
-                if observed_kind in ("execution.started", "execution.finished", "tool.step"):
+                if observed_kind in ("round.phase", "execution.started", "execution.finished", "tool.step"):
                     fields = {k: v for k, v in event.items() if k not in {"type", "kind"}}
                     if observed_kind == "tool.step":
                         identifier = self.ids["attemptId"]
@@ -118,6 +125,36 @@ class AttemptRecorder:
                 self.emit("log.message", **{k: v for k, v in event.items() if k != "type"})
         except (OSError, ValueError, TypeError):
             logger.warning("Could not capture Web UI event", exc_info=True)
+
+    def _capture_observations(self, event):
+        round_number = event.get("round")
+        if type(round_number) is not int or round_number < 1 or event.get("purpose") == "vision_probe":
+            return
+        body = event.get("body")
+        messages = body.get("messages") if isinstance(body, dict) else None
+        if not isinstance(messages, list):
+            return
+        last_user = next((message for message in reversed(messages)
+                          if isinstance(message, dict) and message.get("role") == "user"), {})
+        parts = last_user.get("content")
+        if not isinstance(parts, list):
+            return
+        images = []
+        for part in parts:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                image = part.get("image_url")
+                images.append(image.get("url") if isinstance(image, dict) else image)
+        received_phase = event.get("phase")
+        initial = received_phase == "initial_observation" or round_number == 1 and received_phase == "coding"
+        phase = "initial_observation" if initial else "visual_feedback"
+        label = "初始观察图" if initial else "模型输入图"
+        for name in store_tool_images(self.attempt, images):
+            observation = round_number, phase, name
+            if observation in self.observations:
+                continue
+            self.emit("observation.frame", sourceId="simulation", asset=f"{ATTACHMENTS}/{name}",
+                      round=round_number, phase=phase, label=label)
+            self.observations.add(observation)
 
     def recover_tool_steps(self, source: Path) -> None:
         """Restore tool updates present in the supervisor log after transfer."""

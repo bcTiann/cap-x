@@ -6,10 +6,49 @@ import logging
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from typing import Any
 
 Observer = Callable[..., None]
 logger = logging.getLogger(__name__)
+_observation: ContextVar[dict[str, Any] | None] = ContextVar("trial_observation", default=None)
+
+
+def observation_fields() -> dict[str, Any]:
+    """Snapshot the caller's current round, phase, and request purpose."""
+    return dict(_observation.get() or {})
+
+
+def _send(observer: Observer, kind: str, **fields: Any) -> None:
+    try:
+        observer(kind, **fields)
+    except Exception:
+        logger.warning("Could not write trial observation", exc_info=True)
+
+
+@contextmanager
+def observe_phase(observer: Observer | None, phase: str, *, round_number: int | None = None) -> Iterator[None]:
+    """Mark a real evaluation phase and scope observations to that phase."""
+    fields: dict[str, str | int] = {"phase": phase}
+    if round_number is not None:
+        fields["round"] = round_number
+    token = _observation.set(fields)
+    try:
+        if observer is not None:
+            _send(observer, "round.phase", **fields)
+        yield
+    finally:
+        _observation.reset(token)
+
+
+@contextmanager
+def observe_model_request(purpose: str, role: str | None = None) -> Iterator[None]:
+    """Label an actual model call without touching its request or options."""
+    token = _observation.set({**observation_fields(), "purpose": purpose, "role": role or purpose})
+    try:
+        yield
+    finally:
+        _observation.reset(token)
 
 
 def trial_observation_scope(observer: Observer | None):
@@ -33,11 +72,10 @@ def observe_block(observer: Observer | None, block: int, code: str) -> Iterator[
     attempt_id = None
     finished = None
 
+    phase_fields = observation_fields()
+
     def send(kind: str, **fields: Any) -> None:
-        try:
-            observer(kind, **{**fields, "attempt_id": attempt_id, "block_id": str(block)})
-        except Exception:
-            logger.warning("Could not write trial observation", exc_info=True)
+        _send(observer, kind, **{**fields, **phase_fields, "attempt_id": attempt_id, "block_id": str(block)})
 
     def emit(kind: str, **fields: Any) -> None:
         nonlocal finished

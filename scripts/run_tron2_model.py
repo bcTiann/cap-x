@@ -254,6 +254,7 @@ def _evaluate(
     from capx.envs.launch import LaunchArgs
     from capx.harness.runner import _start_api_servers, _stop_api_servers
     from capx.harness.settings import CameraLabels, TrialOptions
+    from capx.harness.telemetry import observe_model_request, observe_phase
     from capx.integrations.tron2.left_motion import get_left_motion_backend
     from capx.llm.client import ModelRequestOptions, is_openrouter_model
     from capx.utils.launch_utils import _load_config
@@ -297,6 +298,7 @@ def _evaluate(
         post, capture_frame, observe = resources.enter_context(trace_evaluation(
             model_url, vdm_url, vdm_model, (coding_api_key, vdm_api_key), stream, stream_qwen=use_rgbd,
             attachment_root=cli.dashboard_events.parent if record_tools else None,
+            structured_rounds=record_tools,
         ))
 
     cameras = console_feedback = None
@@ -385,13 +387,15 @@ def _evaluate(
         _wait_for_controller(env, cli.route2_startup_dir)
         try:
             if visual_feedback:
-                _check_vision_endpoint(launch.model, launch.server_url, coding_api_key, cli.model_is_vlm,
-                                       reuse_verified=cli.reuse_verified_vision, post=post)
+                with observe_phase(None, "preflight"), observe_model_request("vision_probe", role="coding"):
+                    _check_vision_endpoint(launch.model, launch.server_url, coding_api_key, cli.model_is_vlm,
+                                           reuse_verified=cli.reuse_verified_vision, post=post)
                 report["verified_vision_endpoints"].append("coding")
             if vdm_model:
-                _check_vision_endpoint(vdm_model, launch.visual_differencing_model_server_url, vdm_api_key,
-                                       cli.vdm_model_is_vlm or (vdm_model == cli.model and cli.model_is_vlm),
-                                       reuse_verified=cli.reuse_verified_vision, post=post)
+                with observe_phase(None, "preflight"), observe_model_request("vision_probe", role="visual_differencing"):
+                    _check_vision_endpoint(vdm_model, launch.visual_differencing_model_server_url, vdm_api_key,
+                                           cli.vdm_model_is_vlm or (vdm_model == cli.model and cli.model_is_vlm),
+                                           reuse_verified=cli.reuse_verified_vision, post=post)
                 report["verified_vision_endpoints"].append("visual_differencing")
         except Exception as exc:
             report["vision_probe_error"] = str(exc)

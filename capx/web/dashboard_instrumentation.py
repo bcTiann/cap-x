@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 
+from capx.harness.telemetry import observation_fields
 from capx.web.tool_attachments import DIRECTORY as TOOL_ATTACHMENTS, store_tool_images
 
 
@@ -191,9 +192,23 @@ def _collect_qwen_stream(response, on_delta):
     return metadata | {"object": "chat.completion", "choices": [choice], "usage": usage}
 
 
+def _model_provider(identifier: str) -> str | None:
+    model = identifier.lower()
+    if model.startswith(("codex", "openai/codex", "gpt-", "openai/gpt-")):
+        return "codex" if "codex" in model else "openai"
+    if model.startswith("qwen"):
+        return "qwen"
+    if model.startswith(("claude", "anthropic/claude")):
+        return "anthropic"
+    if model.startswith(("gemini", "google/gemini")):
+        return "google"
+    namespace, separator, _ = model.partition("/")
+    return namespace if separator and namespace in {"deepseek", "meta-llama", "mistralai", "z-ai", "x-ai"} else None
+
+
 @contextmanager
 def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, *, stream_qwen=False,
-                     attachment_root=None):
+                     attachment_root=None, structured_rounds=False):
     """Supply the model transport and frame observer for one live evaluation."""
     import requests
     from PIL import Image
@@ -216,7 +231,9 @@ def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, 
         endpoint = endpoints.get(url)
         if endpoint is None:
             return original_post(url, *positional, **options)
-        model, role = endpoint
+        model, endpoint_role = endpoint
+        observed = observation_fields() if structured_rounds else {}
+        role = observed.pop("role", endpoint_role)
 
         request_id = uuid.uuid4().hex
         headers = options.get("headers") or {}
@@ -228,10 +245,16 @@ def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, 
         request_secrets = sorted(filter(None, request_secrets), key=len, reverse=True)
         source = positional[0] if positional else options.get("data")
         payload = _decode_body(source if source is not None else options.get("json"))
+        if structured_rounds and isinstance(payload, dict) and isinstance(identifier := payload.get("model"), str):
+            observed["model_id"] = _redact(identifier, request_secrets)
+            if provider := _model_provider(identifier):
+                observed["provider"] = provider
         # The stock policy caller includes this marker. The same endpoint also
         # gets a one-shot JSON color probe, which must remain non-streaming.
         template = payload.get("chat_template_kwargs") if isinstance(payload, dict) else None
-        streaming = (stream_qwen and model == "qwen" and role == "coding" and isinstance(template, dict)
+        # Purpose labels only affect observation. Preserve the established
+        # transport path even if the same endpoint also performs differencing.
+        streaming = (stream_qwen and model == "qwen" and endpoint_role == "coding" and isinstance(template, dict)
                      and "enable_thinking" in template and not payload.get("stream") and not options.get("stream"))
         if streaming:
             payload = payload | {
@@ -246,7 +269,7 @@ def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, 
                 options["json"] = payload
             options.update(stream=True, allow_redirects=False)
         emit(type="request", model=model, role=role, text="API request", request_id=request_id,
-             body=_redact(payload, request_secrets))
+             body=_redact(payload, request_secrets), **observed)
 
         try:
             response = original_post(url, *positional, **options)
@@ -257,7 +280,8 @@ def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, 
                     _ = response.content
             elif streaming:
                 delta_batch = _QwenDeltas(
-                    lambda **delta: emit(type="delta", model=model, role=role, request_id=request_id, **delta),
+                    lambda **delta: emit(type="delta", model=model, role=role, request_id=request_id,
+                                         **observed, **delta),
                     request_secrets,
                 )
                 try:
@@ -276,13 +300,13 @@ def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, 
                 response.headers["Content-Length"] = str(len(response.content))
         except _QwenStreamError as error:
             emit(type="reply", model=model, role=role, text="API stream error", request_id=request_id,
-                 status="stream_error", body=str(error))
+                 status="stream_error", body=str(error), **observed)
             raise
         except requests.exceptions.RequestException as error:
             status = (str(error.response.status_code) if streaming and error.response is not None
                       else "network_error")
             emit(type="reply", model=model, role=role, text=type(error).__name__, request_id=request_id,
-                 status=status, body=_redact(str(error), request_secrets))
+                 status=status, body=_redact(str(error), request_secrets), **observed)
             raise
 
         try:
@@ -290,7 +314,7 @@ def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, 
         except ValueError:
             body = response.text
         emit(type="reply", model=model, role=role, text="API response", request_id=request_id,
-             status=str(response.status_code), body=_redact(body, request_secrets))
+             status=str(response.status_code), body=_redact(body, request_secrets), **observed)
         return response
 
     frame_ready = threading.Condition()
@@ -306,7 +330,7 @@ def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, 
                 frame_ready.wait_for(lambda: pending_frame is not None or closed)
                 if pending_frame is None:
                     return
-                frame = pending_frame
+                frame, fields = pending_frame
                 pending_frame = None
             try:
                 image = Image.fromarray(frame)
@@ -314,7 +338,7 @@ def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, 
                 with io.BytesIO() as output:
                     image.save(output, format="JPEG", quality=70)
                     jpeg = base64.b64encode(output.getvalue()).decode("ascii")
-                emit(type="frame", model="sim", text="Simulation camera", jpeg=jpeg)
+                emit(type="frame", model="sim", text="Simulation camera", jpeg=jpeg, **fields)
             except Exception as error:
                 preview_enabled = False
                 emit(type="note", model="sim", text=f"Camera preview stopped ({type(error).__name__})")
@@ -326,13 +350,18 @@ def trace_evaluation(model_url, vdm_url, vdm_model, token_values, event_stream, 
         if preview_enabled and now - last_frame_at >= 0.25:
             last_frame_at = now
             with frame_ready:
-                pending_frame = frame
+                pending_frame = (frame, observation_fields() if structured_rounds else {})
                 frame_ready.notify()
 
     preview_thread = threading.Thread(target=publish_frames, name="capx-dashboard-camera", daemon=True)
     preview_thread.start()
     try:
         def observe(kind, **fields):
+            if not structured_rounds:
+                if kind == "round.phase":
+                    return
+                fields.pop("round", None)
+                fields.pop("phase", None)
             if kind == "tool.step" and attachment_root is not None:
                 names = store_tool_images(attachment_root, fields.get("images"))
                 fields["images"] = [f"{TOOL_ATTACHMENTS}/{name}" for name in names]

@@ -38,7 +38,7 @@ await withChrome({chromePath, output}, async ({cdp, evaluate, screenshot}) => {
   const scope = 'document.querySelector(\'select[aria-label="Experiment scope"]\')';
   const header = 'document.querySelector(\'[aria-label="Attempt elapsed"]\')?.textContent.trim()';
   const timeline = 'document.querySelector(\'[aria-label="Event timeline"]\')';
-  const eventKinds = `Array.from(${timeline}?.querySelectorAll('article strong') ?? [], node => node.textContent)`;
+  const reward = 'document.querySelector(\'[aria-label="Trial summary"] [data-metric="reward"] dd\')';
   const optionValues = `Array.from(${attempt}.options, option => option.value)`;
   const selected = id => waitFor(() => evaluate(`${attempt}?.value === ${JSON.stringify(id)}`), id);
   async function openPage(key, value, id) {
@@ -67,9 +67,10 @@ await withChrome({chromePath, output}, async ({cdp, evaluate, screenshot}) => {
   await openPage('run', archiveAlias, archived.attemptId);
   assert.equal(await evaluate('new URLSearchParams(location.search).get("attempt")'), archived.attemptId);
   await reload(archived.attemptId);
-  await waitFor(() => evaluate(`(() => { const events = ${eventKinds};
-    return ['model.request','model.response','metrics.recorded'].every(kind => events.includes(kind))
-      && ${timeline}.textContent.includes('reward'); })()`), 'archived model dialogue and score', 60);
+  await waitFor(() => evaluate(`(() => {
+    const headers = Array.from(${timeline}?.querySelectorAll('article summary') ?? [], node => node.textContent);
+    return ['Raw request', 'Raw response'].every(label => headers.includes(label)) && ${reward}?.textContent.trim() === '0';
+  })()`), 'archived model dialogue and score', 60);
   await evaluate(`Array.from(document.querySelectorAll('button'))
     .find(button => button.textContent === 'Play recording')?.click()`);
   const video = await waitFor(() => evaluate(`(() => { const video = document.querySelector('video');
@@ -121,7 +122,8 @@ await withChrome({chromePath, output}, async ({cdp, evaluate, screenshot}) => {
     const entry = byAlias(standaloneAlias);
     assert.equal(entry?.source, 'standalone');
     await openPage('run', standaloneAlias, entry.attemptId);
-    await waitFor(() => evaluate(`${eventKinds}.includes('metrics.recorded')`), 'standalone evaluation metrics');
+    await waitFor(() => evaluate(`${reward}?.textContent.trim() !== '未知' && Boolean(${reward})`),
+      'standalone evaluation metrics');
     standalone = {id: entry.attemptId, status: await status(entry.state)};
   }
   const result = {

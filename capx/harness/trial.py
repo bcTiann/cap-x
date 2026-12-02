@@ -27,7 +27,7 @@ from PIL import Image
 from capx.envs.configs.instantiate import instantiate
 from capx.envs.tasks.base import CodeExecutionEnvBase
 from capx.harness.settings import CameraLabels, DEFAULT_TRIAL_OPTIONS
-from capx.harness.telemetry import observe_block, trial_observation_scope
+from capx.harness.telemetry import observe_block, observe_model_request, observe_phase, trial_observation_scope
 
 from capx.llm.client import (
     VLM_MODELS,
@@ -298,6 +298,11 @@ def _capture_initial_visual_feedback(
     return visual_feedback_imgs, visual_feedback_base64_history, task_description
 
 
+def _query_visual_model(args: ModelQueryArgs, prompt: list[dict[str, Any]]) -> str:
+    with observe_model_request("visual_differencing"):
+        return _query_model(args, prompt)["content"]
+
+
 def _describe_initial_scene(
     visual_differencing_args: ModelQueryArgs,
     task_description: str,
@@ -338,7 +343,7 @@ def _describe_initial_scene(
         },
         {"role": "user", "content": user_content},
     ]
-    return _query_model(visual_differencing_args, prompt)["content"]
+    return _query_visual_model(visual_differencing_args, prompt)
 
 
 def _get_visual_differencing_feedback(
@@ -398,7 +403,7 @@ def _get_visual_differencing_feedback(
         },
         {"role": "user", "content": user_content},
     ]
-    return _query_model(visual_differencing_args, prompt)["content"]
+    return _query_visual_model(visual_differencing_args, prompt)
 
 
 # ---------------------------------------------------------------------------
@@ -474,7 +479,7 @@ def _get_video_differencing_feedback(
         },
         {"role": "user", "content": user_content},
     ]
-    return _query_model(visual_differencing_args, prompt)["content"]
+    return _query_visual_model(visual_differencing_args, prompt)
 
 
 # ---------------------------------------------------------------------------
@@ -495,21 +500,22 @@ def _query_initial_code(
     with open(os.path.join(config["output_dir"], "initial_prompt.txt"), "w") as f:
         f.write(str(obs["full_prompt"]))
 
-    ensemble_data = None
-    if config["use_parallel_ensemble"]:
-        if config.get("use_multimodel", False):
-            print("RUNNING MULTIMODEL ENSEMBLE QUERY")
-            out = _query_model_ensemble(args, obs["full_prompt"], is_multiturn=False)
+    with observe_model_request("coding"):
+        ensemble_data = None
+        if config["use_parallel_ensemble"]:
+            if config.get("use_multimodel", False):
+                print("RUNNING MULTIMODEL ENSEMBLE QUERY")
+                out = _query_model_ensemble(args, obs["full_prompt"], is_multiturn=False)
+            else:
+                print("RUNNING SINGLE MODEL ENSEMBLE QUERY")
+                out = _query_single_model_ensemble(args, obs["full_prompt"], args.model, is_multiturn=False)
+            ensemble_data = {
+                "ensemble_candidates_txt": out["ensemble_candidates_txt"],
+                "ensemble_synthesis_txt": out["ensemble_synthesis_txt"],
+            }
         else:
-            print("RUNNING SINGLE MODEL ENSEMBLE QUERY")
-            out = _query_single_model_ensemble(args, obs["full_prompt"], args.model, is_multiturn=False)
-        ensemble_data = {
-            "ensemble_candidates_txt": out["ensemble_candidates_txt"],
-            "ensemble_synthesis_txt": out["ensemble_synthesis_txt"],
-        }
-    else:
-        options = config.get("trial_options", DEFAULT_TRIAL_OPTIONS).coding_request
-        out = _query_model(args, obs["full_prompt"], options=options)
+            options = config.get("trial_options", DEFAULT_TRIAL_OPTIONS).coding_request
+            out = _query_model(args, obs["full_prompt"], options=options)
 
     return out["content"], out["reasoning"], ensemble_data, out.get("incomplete_response")
 
@@ -573,33 +579,39 @@ def _handle_multi_turn_step(
         (config["use_visual_feedback"] and args.model in VLM_MODELS)
         or (config["use_img_differencing"] and visual_differencing_args.model in VLM_MODELS)
     )
-    if needs_visual and hasattr(env, "render"):
-        vf_base64, vf_img = _get_visual_feedback(env)
-        visual_feedback_imgs.append(vf_img)
-        visual_feedback_base64_history.append(vf_base64)
+    render_feedback = needs_visual and hasattr(env, "render")
+    video_feedback = bool(config.get("use_video_differencing") and turn_frames)
+    observed_feedback = (render_feedback or video_feedback
+                         or (config["use_img_differencing"] and len(visual_feedback_base64_history) >= 2))
+    with observe_phase(trial_options.observer if observed_feedback else None,
+                       "visual_feedback", round_number=code_block_idx):
+        if render_feedback:
+            vf_base64, vf_img = _get_visual_feedback(env)
+            visual_feedback_imgs.append(vf_img)
+            visual_feedback_base64_history.append(vf_base64)
 
-        # Also capture wrist camera snapshot for image-based multiview
-        if use_wrist and hasattr(env, "render_wrist") and wrist_base64_history is not None:
-            wrist_result = _get_visual_feedback(env, use_wrist_camera=True)
-            if wrist_result[0] is not None and isinstance(wrist_result[0], list) and len(wrist_result[0]) > 1:
-                wrist_base64_history.append(wrist_result[0][1])  # index 1 = wrist image
+            # Also capture wrist camera snapshot for image-based multiview
+            if use_wrist and hasattr(env, "render_wrist") and wrist_base64_history is not None:
+                wrist_result = _get_visual_feedback(env, use_wrist_camera=True)
+                if wrist_result[0] is not None and isinstance(wrist_result[0], list) and len(wrist_result[0]) > 1:
+                    wrist_base64_history.append(wrist_result[0][1])  # index 1 = wrist image
 
-    # Determine differencing feedback
-    differencing_feedback = None
-    is_video_feedback = False
+        # Determine differencing feedback
+        differencing_feedback = None
+        is_video_feedback = False
 
-    if config.get("use_video_differencing") and turn_frames:
-        # Video-based differencing: pass video of this turn to VDM
-        differencing_feedback = _get_video_differencing_feedback(
-            visual_differencing_args, task_description, turn_frames, wrist_turn_frames,
-        )
-        is_video_feedback = True
-    elif config["use_img_differencing"] and len(visual_feedback_base64_history) >= 2:
-        # Image-based differencing: pass before/after images to VDM
-        differencing_feedback = _get_visual_differencing_feedback(
-            visual_differencing_args, task_description, visual_feedback_base64_history,
-            wrist_base64_history=wrist_base64_history, cameras=trial_options.cameras,
-        )
+        if video_feedback:
+            # Video-based differencing: pass video of this turn to VDM
+            differencing_feedback = _get_video_differencing_feedback(
+                visual_differencing_args, task_description, turn_frames, wrist_turn_frames,
+            )
+            is_video_feedback = True
+        elif config["use_img_differencing"] and len(visual_feedback_base64_history) >= 2:
+            # Image-based differencing: pass before/after images to VDM
+            differencing_feedback = _get_visual_differencing_feedback(
+                visual_differencing_args, task_description, visual_feedback_base64_history,
+                wrist_base64_history=wrist_base64_history, cameras=trial_options.cameras,
+            )
 
     # Only pass visual feedback to prompt if visual_feedback is enabled
     if not config["use_visual_feedback"]:
@@ -625,20 +637,24 @@ def _handle_multi_turn_step(
         _label_current_cameras(decision_prompt, visual_feedback_base64, wrist_url, trial_options.cameras)
 
     # Query model
-    multiturn_ensemble_entry = None
-    if config["use_parallel_ensemble"]:
-        if config.get("use_multimodel", False):
-            print("RUNNING MULTITURN MULTIMODEL ENSEMBLE QUERY")
-            content = _query_model_ensemble(args, decision_prompt, is_multiturn=True)
+    with (
+        observe_phase(trial_options.observer, "coding", round_number=code_block_idx + 1),
+        observe_model_request("coding"),
+    ):
+        multiturn_ensemble_entry = None
+        if config["use_parallel_ensemble"]:
+            if config.get("use_multimodel", False):
+                print("RUNNING MULTITURN MULTIMODEL ENSEMBLE QUERY")
+                content = _query_model_ensemble(args, decision_prompt, is_multiturn=True)
+            else:
+                print("RUNNING MULTITURN SINGLE MODEL ENSEMBLE QUERY")
+                content = _query_single_model_ensemble(args, decision_prompt, args.model, is_multiturn=True)
+            multiturn_ensemble_entry = {
+                "ensemble_candidates_txt": content.get("ensemble_candidates_txt", ""),
+                "ensemble_synthesis_txt": content.get("ensemble_synthesis_txt", ""),
+            }
         else:
-            print("RUNNING MULTITURN SINGLE MODEL ENSEMBLE QUERY")
-            content = _query_single_model_ensemble(args, decision_prompt, args.model, is_multiturn=True)
-        multiturn_ensemble_entry = {
-            "ensemble_candidates_txt": content.get("ensemble_candidates_txt", ""),
-            "ensemble_synthesis_txt": content.get("ensemble_synthesis_txt", ""),
-        }
-    else:
-        content = _query_model(args, decision_prompt, options=trial_options.coding_request)
+            content = _query_model(args, decision_prompt, options=trial_options.coding_request)
 
     reasoning = content["reasoning"]
     if reason := content.get("incomplete_response"):
@@ -768,21 +784,22 @@ def _execute_trial(
         )
 
     # --- 2. Capture initial visual feedback ---
-    visual_feedback_imgs, visual_feedback_base64_history, task_description = (
-        _capture_initial_visual_feedback(env, obs, config, args, visual_differencing_args)
-    )
+    with observe_phase(trial_options.observer, "initial_observation", round_number=1):
+        visual_feedback_imgs, visual_feedback_base64_history, task_description = (
+            _capture_initial_visual_feedback(env, obs, config, args, visual_differencing_args)
+        )
 
-    # Seed wrist base64 history with initial wrist image
-    if use_wrist and wrist_base64_history is not None and hasattr(env, "render_wrist"):
-        wrist_img = env.render_wrist()
-        if wrist_img is not None:
-            pil_wrist = Image.fromarray(wrist_img)
-            buf = io.BytesIO()
-            pil_wrist.save(buf, format="png")
-            wrist_base64_history.append(
-                f"data:image/png;base64,"
-                f"{base64.b64encode(buf.getvalue()).decode('utf-8')}"
-            )
+        # Seed wrist base64 history with initial wrist image
+        if use_wrist and wrist_base64_history is not None and hasattr(env, "render_wrist"):
+            wrist_img = env.render_wrist()
+            if wrist_img is not None:
+                pil_wrist = Image.fromarray(wrist_img)
+                buf = io.BytesIO()
+                pil_wrist.save(buf, format="png")
+                wrist_base64_history.append(
+                    f"data:image/png;base64,"
+                    f"{base64.b64encode(buf.getvalue()).decode('utf-8')}"
+                )
 
     initial_unavailable = None
     # --- 3. Initial code generation ---
@@ -793,7 +810,8 @@ def _execute_trial(
         reasoning = None
         ensemble_data = None
     else:
-        raw_code, reasoning, ensemble_data, initial_unavailable = _query_initial_code(args, config, obs)
+        with observe_phase(trial_options.observer, "coding", round_number=1):
+            raw_code, reasoning, ensemble_data, initial_unavailable = _query_initial_code(args, config, obs)
 
     # Initialize partial artifacts for timeout recovery
     if partial_artifacts is not None:
@@ -862,7 +880,10 @@ def _execute_trial(
         # Record frame index before step
         frame_start = env.get_video_frame_count() if recording_frames else 0
 
-        with observe_block(trial_options.observer, code_block_idx, code) as emit:
+        with (
+            observe_phase(trial_options.observer, "execution", round_number=code_block_idx),
+            observe_block(trial_options.observer, code_block_idx, code) as emit,
+        ):
             obs_next, reward, terminated, truncated, info_step = env.step(code)
             if emit is not None:
                 emit("execution.finished", sandbox_rc=info_step.get("sandbox_rc"),
@@ -902,9 +923,10 @@ def _execute_trial(
                 if info_step["stderr"]:
                     stderr_history.append(info_step["stderr"])
                 if visual_feedback_base64_history and hasattr(env, "render"):
-                    _, final_img = _get_visual_feedback(env)
-                    if final_img is not None:
-                        visual_feedback_imgs.append(final_img)
+                    with observe_phase(trial_options.observer, "visual_feedback", round_number=code_block_idx):
+                        _, final_img = _get_visual_feedback(env)
+                        if final_img is not None:
+                            visual_feedback_imgs.append(final_img)
                 budget_exhausted = True
                 print(f"budget_exhausted: executed {code_block_idx} code blocks")
                 break

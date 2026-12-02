@@ -51,6 +51,13 @@ python3 web-ui/tests/phase1_preview.py --experiments-root ~/Cap-X-experiments
 - 自动测试涵盖流式草稿归并、共用模型地址时的用途、轮次与筛选、滚动位置、旧请求晚到、重试深链接、已知单位和未知指标、媒体选择优先级以及无视频回退。用 8 组请求和 2,535 条增量的成功叠块记录验证分页和刷新恢复。
 - Chrome 实测实时开关和按来源筛选。新帧到达后已固定的 A 图保持原样，选择 B 图可对照，返回后可继续跟随相机。完成试次默认看到合并录像，可播放、拖动进度并切回最新帧。在桌面验证分屏拖动和键盘调整，在 420 px 验证上下布局。旧存档与新成功叠块均通过页面验收。
 
+阶段 3 本机浏览器验收读取实验根下的真实叠块归档，并另起隔离的实时事件夹具。新记录在线保存可固定的观察图。旧记录从已有图片、分轮录像和可验证的轮次元数据回放。
+
+```sh
+npm --prefix web-ui run build
+python3 web-ui/tests/phase3_preview.py --experiments-root ~/Cap-X-experiments
+```
+
 ## 阶段 4 修复官方 8200 的 TRON2 交互链路
 
 - 通过 `capx/envs/launch.py`、`capx/utils/launch_utils.py` 和 `capx/web/server.py` 共用服务端参数解析。优先级为本次表单显式编辑、启动配置对应的显式 CLI 参数、所选 YAML、兼容默认值。明确表示未设置，保留 `0`、`false` 和显式传入旧默认值的情况。模型、地址、温度、token 上限、推理配置、视觉模型和交互设置来自解析结果。凭据只留服务端。

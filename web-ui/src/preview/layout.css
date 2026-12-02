@@ -1,0 +1,20 @@
+.preview-panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(22rem, 55dvh) minmax(19rem, auto);
+  overflow-y: auto;
+}
+
+.preview-panes > section,
+.preview-panes > aside {
+  min-height: 0;
+  min-width: 0;
+}
+
+@media (min-width: 768px) {
+  .preview-panes {
+    grid-template-columns: minmax(0, var(--timeline-width)) 0.5rem minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    overflow: hidden;
+  }
+}

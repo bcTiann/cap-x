@@ -95,6 +95,12 @@ def _store(root, data, expected=None):
     return name
 
 
+def store_snapshot(root, data):
+    """Save a camera frame and return its immutable relative asset."""
+    name = _store(root, data)
+    return f"{DIRECTORY}/{name}" if name is not None else None
+
+
 def store_tool_images(root, images, *, attempt_id=None, keep_missing=False):
     """Resolve existing references or save producer data URIs and base64 images."""
     if not isinstance(images, (list, tuple)):

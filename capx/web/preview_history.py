@@ -7,6 +7,7 @@ from datetime import datetime
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
+import re
 
 from capx.utils.experiment_paths import experiments_root
 from capx.web.attempt_state import has_scored_result
@@ -20,10 +21,12 @@ _TERMINAL = TERMINAL_STATES | {"superseded"}
 _MEDIA_SUFFIXES = {".jpg", ".jpeg", ".png", ".mp4"}
 _SIMULATION = {"id": "simulation", "label": "Simulation camera"}
 _MODEL_EVENTS = {"request": "model.request", "delta": "model.delta", "reply": "model.response"}
-_EXECUTION_EVENTS = {"execution.started", "execution.finished", "tool.step"}
+_EXECUTION_EVENTS = {"round.phase", "execution.started", "execution.finished", "tool.step"}
+_TURN_VIDEO = re.compile(r"video_turn_([0-9]{2,})(_wrist)?\.mp4")
+_FEEDBACK_IMAGE = re.compile(r"visual_feedback_([0-9]{2,})\.png")
 _METRIC_METADATA = {"trial", "seed", "task", "video", "video_error", "error", "trial_artifacts"}
 _NATIVE_EVENTS = {
-    "attempt.state", "camera.frame", "media.ready", "log.message", "metrics.recorded",
+    "attempt.state", "camera.frame", "observation.frame", "media.ready", "log.message", "metrics.recorded",
     *_MODEL_EVENTS.values(), *_EXECUTION_EVENTS,
 }
 
@@ -224,13 +227,15 @@ class HistoryAttempt:
             events = self._native_events(start, limit)
             state = native.get("state")
             finalized = isinstance(state, str) and state in _TERMINAL
-            if terminal and not finalized and len(events) < limit:
-                events.extend(self._native_footer(start + len(events), limit - len(events)))
+            if terminal and len(events) < limit:
+                events.extend(self._native_footer(start + len(events), limit - len(events), include_summary=not finalized))
         else:
             events = self._legacy_events(start, limit, terminal=terminal)
         return {"events": events, "next": events[-1]["seq"] if events else after}
 
     def _event(self, sequence, kind, data, *, timestamp=None, elapsed=None):
+        if kind == "camera.frame" and data.get("snapshotAsset") is not None and self.asset(data["snapshotAsset"]) is None:
+            data = {key: value for key, value in data.items() if key != "snapshotAsset"}
         if kind == "tool.step" and isinstance(images := data.get("images"), list):
             original_id = f"{self.run_id}:{self.trial_id}:{self.attempt_name}"
             references = []
@@ -259,7 +264,7 @@ class HistoryAttempt:
             kind, data = row.get("kind"), row.get("data")
             if not isinstance(kind, str) or kind not in _NATIVE_EVENTS or not isinstance(data, dict):
                 kind, data = "log.message", {"text": "This archived event is unavailable."}
-            if kind in {"camera.frame", "media.ready"} and self.asset(data.get("asset")) is None:
+            if kind in {"camera.frame", "observation.frame", "media.ready"} and self.asset(data.get("asset")) is None:
                 kind, data = "log.message", {"text": "This archived media file is unavailable."}
             events.append(self._event(sequence, kind, data, timestamp=row.get("timestamp"), elapsed=row.get("elapsedMs")))
         return events
@@ -274,7 +279,7 @@ class HistoryAttempt:
                 pass
         return {}
 
-    def _native_footer(self, start, limit):
+    def _native_footer(self, start, limit, *, include_summary):
         # A launcher can recover scored artifacts after the event writer has stopped.
         # Preserve its original sequence and derive a footer in the read-only view.
         files = self._event_files(DIRECTORY)
@@ -282,7 +287,10 @@ class HistoryAttempt:
         if start < count:
             return []
         trial = self.trial
-        return self._footer(start, limit, count, trial, self._snapshot(trial, include_events=False))
+        tail = self._turn_media(trial)
+        if include_summary:
+            tail.extend(self._summary_events(trial, self._snapshot(trial, include_events=False)))
+        return self._footer(start, limit, count, tail)
 
     def _legacy_events(self, start, limit, *, terminal):
         files = self._event_files("events") if self.source != "standalone" else []
@@ -310,12 +318,14 @@ class HistoryAttempt:
         if not terminal:
             return page
         if len(page) < limit:
-            page.extend(self._footer(start + len(page), limit - len(page), count, trial, snapshot))
+            assets_in_stream = {event.get("asset") for event in fallback if isinstance(event.get("asset"), str)}
+            tail = self._turn_media(trial, exclude=assets_in_stream)
+            tail.extend(self._summary_events(trial, snapshot))
+            page.extend(self._footer(start + len(page), limit - len(page), count, tail))
         return page
 
-    def _footer(self, start, limit, count, trial, snapshot):
+    def _footer(self, start, limit, count, tail):
         offset = max(0, start - count)
-        tail = self._summary_events(trial, snapshot)
         return [self._event(count + index, kind, data)
                 for index, (kind, data) in enumerate(tail[offset:offset + limit], offset)]
 
@@ -323,7 +333,9 @@ class HistoryAttempt:
         kind = row.get("type")
         observed = row.get("kind")
         if isinstance(kind, str) and kind in _MODEL_EVENTS:
-            data = {key: row[key] for key in ("model", "role", "status", "body", "content", "reasoning", "turn") if key in row}
+            data = {key: row[key] for key in (
+                "model", "provider", "role", "purpose", "status", "body", "content", "reasoning", "turn", "round", "phase",
+            ) if key in row}
             data.setdefault("model", self.model or "model")
             data["request_id"] = _string(row.get("request_id"), request_id, default=f"archive-event-{sequence}")
             if kind == "reply" and "body" not in data:
@@ -337,11 +349,52 @@ class HistoryAttempt:
             path = self.asset(asset)
             if path is not None:
                 data = {"sourceId": "simulation", "asset": asset}
+                if (match := _TURN_VIDEO.fullmatch(path.name)) is not None:
+                    return self._turn_video(asset, match)
                 if path.suffix.lower() == ".mp4":
                     return "media.ready", data | {"mediaType": "video"}
+                if (match := _FEEDBACK_IMAGE.fullmatch(path.name)) is not None:
+                    return self._feedback_image(asset, int(match.group(1)))
                 return "camera.frame", data
         text = row.get("text") if kind == "note" else None
         return "log.message", {"text": text if isinstance(text, str) else "This archived event is unavailable."}
+
+    @staticmethod
+    def _turn_video(asset, match):
+        return "media.ready", {
+            "sourceId": "wrist" if match.group(2) else "simulation",
+            "asset": asset, "mediaType": "video", "turn": int(match.group(1)) + 1,
+        }
+
+    @staticmethod
+    def _feedback_image(asset, index):
+        # Some historical runs save both cameras. Only the first image has a
+        # reliable initial-observation boundary without per-image metadata.
+        data = {"sourceId": "simulation", "asset": asset,
+                "label": "初始观察" if index == 0 else f"归档观察 {index}"}
+        if index == 0:
+            data.update(phase="initial_observation", round=1)
+        return "observation.frame", data
+
+    def _turn_media(self, trial, *, exclude=()):
+        evaluation = self.evaluation()
+        trial_root = _trial_directory(evaluation, trial) if evaluation is not None else None
+        if trial_root is None or self.path is None or not trial_root.is_relative_to(self.path):
+            return []
+        records = []
+        try:
+            for file in sorted(trial_root.iterdir()):
+                clip = _TURN_VIDEO.fullmatch(file.name)
+                frame = _FEEDBACK_IMAGE.fullmatch(file.name)
+                if not clip and not frame:
+                    continue
+                asset = file.relative_to(self.path).as_posix()
+                if asset in exclude or self.asset(asset) is None:
+                    continue
+                records.append(self._turn_video(asset, clip) if clip else self._feedback_image(asset, int(frame.group(1))))
+        except OSError:
+            pass
+        return records
 
     def _summary_events(self, trial, snapshot):
         events = []
