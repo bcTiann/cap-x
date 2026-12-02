@@ -14,7 +14,7 @@ from urllib.request import urlopen
 
 from capx.cli.tron2_lifecycle import PreviewAttempt
 from capx.web.attempt_state import project_attempt
-from capx.web.preview import PreviewHandler
+from capx.web.dashboard import DashboardHandler
 from capx.web.records import AttemptRecorder, write_record
 
 
@@ -133,7 +133,7 @@ class SharedStatusHTTPTest(unittest.TestCase):
             original = AttemptRecorder(first, "batch", "seed-003", seed=3, task="lift", profile="M2", model="fixture")
             AttemptRecorder(second, "batch", "seed-003", seed=3, task="lift", profile="M2", model="fixture")
             write_record(first / "launch_status.json", {"exit_code": 1, "ended_at": datetime.now(timezone.utc).isoformat()})
-            with ThreadingHTTPServer(("127.0.0.1", 0), partial(PreviewHandler, runs_dir=root)) as server:
+            with ThreadingHTTPServer(("127.0.0.1", 0), partial(DashboardHandler, runs_dir=root)) as server:
                 thread = Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 base = f"http://127.0.0.1:{server.server_port}"

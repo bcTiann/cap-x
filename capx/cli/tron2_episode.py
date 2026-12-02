@@ -239,6 +239,8 @@ def run(args):
         env.pop("TRON2_MODEL_API_KEY", None)
         env.pop("TRON2_VDM_API_KEY", None)
         env.pop("CAPX_TRON2_CGN_CANDIDATES", None)
+        env.pop("CAPX_WEB_V1", None)
+        env.pop("CAPX_WEB_ATTEMPT_ID", None)
         if vdm_token is not None:
             env["TRON2_VDM_API_KEY"] = vdm_token
         env.update(
@@ -253,8 +255,6 @@ def run(args):
             identifier = preview.recorder.ids["attemptId"] if preview else getattr(args, "web_ui_attempt_id", None)
             if identifier:
                 env["CAPX_WEB_ATTEMPT_ID"] = identifier
-            else:
-                env.pop("CAPX_WEB_ATTEMPT_ID", None)
         url = "http://127.0.0.1:{}/v1/chat/completions"
         command = [
             "bash", "scripts/run_tron2_route2.sh", str(args.vendor), str(args.fixture), str(output),
@@ -337,8 +337,8 @@ def main():
     parser.add_argument("--task", choices=("cube-lift", "cube-stack"), default="cube-lift")
     parser.add_argument("--vdm-model", default=CODEX_VDM_MODEL)
     preview = parser.add_mutually_exclusive_group()
-    preview.add_argument("--web-ui-preview", action="store_true",
-                         help="Record this standalone attempt for the React UI preview.")
+    preview.add_argument("--record-dashboard", "--web-ui-preview", dest="web_ui_preview", action="store_true",
+                         help="Record this standalone attempt for the dashboard.")
     preview.add_argument("--web-ui-forward-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--web-ui-attempt-id", help=argparse.SUPPRESS)
     parser.add_argument("--reuse-verified-vision", action="store_true")
@@ -353,7 +353,7 @@ def main():
         names = args.attempt.parts[-4:]
         if (len(names) != 4 or names[1] != "episodes" or not names[3].startswith("attempt-")
                 or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name) for name in names)):
-            parser.error("--web-ui-preview requires a batch/episodes/trial/attempt-* output directory.")
+            parser.error("--record-dashboard requires a batch/episodes/trial/attempt-* output directory.")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     signal.signal(signal.SIGHUP, signal.default_int_handler)
     args.attempt.parent.mkdir(parents=True, exist_ok=True)

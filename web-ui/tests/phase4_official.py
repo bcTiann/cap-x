@@ -152,7 +152,9 @@ def main():
     chrome = Path(shutil.which(args.chrome) or args.chrome).expanduser().resolve()
     if not os.access(chrome, os.X_OK):
         parser.error("Set --chrome to an executable Chrome binary.")
-    if not (CHECKOUT / "web-ui/dist/index.html").is_file():
+    from capx.web.frontend import frontend_dist
+
+    if not (frontend_dist() / "index.html").is_file():
         parser.error("Build the frontend with npm --prefix web-ui run build.")
     output = Path(mkdtemp(prefix="capx-phase4-official.", dir=args.output_parent)).resolve()
     print(f"Official browser evidence: {output}", flush=True)

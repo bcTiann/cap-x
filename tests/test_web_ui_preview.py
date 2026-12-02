@@ -16,7 +16,7 @@ from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 from capx.cli.tron2 import EVENT_PREFIX, record_event
-from capx.web.preview import PreviewHandler
+from capx.web.dashboard import DashboardHandler
 from capx.web.records import AttemptRecorder
 
 
@@ -45,7 +45,7 @@ class PreviewHTTPTest(unittest.TestCase):
             (attempt / "evaluation" / "short.mp4").write_bytes(b"0123456789")
             first.finish("complete", {"video": "short.mp4", "metrics": [{"key": "never_seen", "value": 0, "unit": "mm"}]})
             second.finish("error", None)
-            server = ThreadingHTTPServer(("127.0.0.1", 0), partial(PreviewHandler, runs_dir=root))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), partial(DashboardHandler, runs_dir=root))
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             url = f"http://127.0.0.1:{server.server_port}"

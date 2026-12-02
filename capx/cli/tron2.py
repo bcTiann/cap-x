@@ -31,6 +31,7 @@ from urllib.request import ProxyHandler, build_opener
 from capx.cli.tron2_episode import STATE_PREFIX
 from capx.cli.tron2_lifecycle import PreviewAttempt
 from capx.utils.experiment_paths import REPO_ROOT, experiments_root
+from capx.web.dashboard_contract import DASHBOARD_HEALTH_PATH, DASHBOARD_PORT, dashboard_identity
 from capx.web.tool_attachments import WIRE_PREFIX, receive_attachment, recover_attachments
 
 
@@ -122,37 +123,65 @@ def stop_local(process):
         process.wait()
 
 
-def episode_url(port, root, episode):
-    run = f"tron2:{root.name}:{episode['id']}"
-    return f"http://127.0.0.1:{port}/?run=" + quote(run, safe=":")
+def episode_url(port, root, episode, *, attempt=None, legacy=False):
+    base = f"http://127.0.0.1:{port}/"
+    if legacy:
+        selection = f"tron2:{root.name}:{episode['id']}"
+        return base + "?run=" + quote(selection, safe=":")
+    active = attempt if attempt is not None else episode.get("active_attempt")
+    if active is None:
+        return base
+    selection = f"{root.name}:{episode['id']}:{Path(active).name}"
+    return base + "?attempt=" + quote(selection, safe=":")
 
 
-def dashboard(root, port, first_episode):
-    identity = f"tron2:{root.name}:{first_episode['id']}"
-    url = f"http://127.0.0.1:{port}/api/runs"
+def matching_dashboard(port, expected):
+    url = f"http://127.0.0.1:{port}{DASHBOARD_HEALTH_PATH}"
+    message = (
+        f"Port {port} is serving a different dashboard protocol, experiment root, "
+        "or application. Choose an unused --dashboard-port."
+    )
     try:
-        entries = from_http(url)
-    except (ConnectionError, URLError, TimeoutError, ValueError):
-        entries = None
-    if isinstance(entries, list) and any(entry.get("id") == identity for entry in entries):
+        actual = from_http(url)
+    except ConnectionRefusedError:
+        return False
+    except URLError as error:
+        if isinstance(error.reason, ConnectionRefusedError):
+            return False
+        raise RuntimeError(message) from error
+    except (ConnectionError, TimeoutError, ValueError) as error:
+        raise RuntimeError(message) from error
+    if actual != expected:
+        raise RuntimeError(message)
+    return True
+
+
+def dashboard(root, port, *, legacy=False):
+    expected = dashboard_identity(root.parent, legacy=legacy)
+    if matching_dashboard(port, expected):
         return
-    if entries is not None:
-        raise RuntimeError(f"Port {port} is serving another dashboard version. Use --dashboard-port {port + 1}.")
+    command = [
+        sys.executable, "-m", "capx.web.dashboard", "--runs-dir", expected["runs_dir"], "--port", str(port),
+    ]
+    if legacy:
+        command.append("--legacy")
     with (root / "dashboard.log").open("ab") as log:
-        process = subprocess.Popen([
-            sys.executable, "-m", "capx.web.dashboard", "--runs-dir", str(root.parent), "--port", str(port),
-        ], cwd=REPO_ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    for _ in range(30):
-        if process.poll() is not None:
-            break
-        try:
-            if any(row.get("id") == identity for row in from_http(url)):
+        process = subprocess.Popen(
+            command, cwd=REPO_ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+        for _ in range(30):
+            # A concurrent launcher may have won the bind using the same root and protocol.
+            if matching_dashboard(port, expected):
                 return
-        except (ConnectionError, URLError, TimeoutError, ValueError):
-            pass
-        time.sleep(0.1)
-    stop_local(process)
-    raise RuntimeError(f"Dashboard could not register this run. See {root / 'dashboard.log'}.")
+            if process.poll() is not None:
+                break
+            time.sleep(0.1)
+        raise RuntimeError(f"Dashboard could not start. See {root / 'dashboard.log'}.")
+    except BaseException:
+        stop_local(process)
+        raise
 
 
 def find_vdm_cli():
@@ -402,10 +431,10 @@ def queue_preview(root, episode, settings):
 
 
 def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, *, vdm_model, source_provenance,
-                reuse_verified_vision, manifest_lock, wait_for_gpu=False, stop=None, web_ui_preview=False,
-                queued=None):
+                reuse_verified_vision, manifest_lock, wait_for_gpu=False, stop=None, record_dashboard=True,
+                queued=None, dashboard_port=DASHBOARD_PORT, legacy_dashboard=False):
     settings = manifest["settings"]
-    if queued is None and web_ui_preview:
+    if queued is None and record_dashboard:
         queued = queue_preview(root, episode, settings)
     attempt, preview = queued or (None, None)
     if stop is not None and stop.is_set():
@@ -445,7 +474,7 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
         "--model", MODEL, "--model-port", model_port, "--vdm-port", vdm_port, "--gpu", gpu,
         "--task", settings.get("task", "cube-lift"),
     ]
-    if web_ui_preview:
+    if record_dashboard:
         command.append("--web-ui-forward-only")
         if preview is not None:
             command.extend(["--web-ui-attempt-id", preview.recorder.ids["attemptId"]])
@@ -455,7 +484,8 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
         command.append("--reuse-verified-vision")
     if wait_for_gpu:
         command.append("--wait-for-gpu")
-    print(f"{episode['id']} · {attempt.name}", flush=True)
+    url = episode_url(dashboard_port, root, episode, attempt=attempt, legacy=legacy_dashboard)
+    print(f"{episode['id']} · {attempt.name} · {url}", flush=True)
     try:
         process = subprocess.Popen(sim.command(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    start_new_session=True)
@@ -470,7 +500,7 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
 
     def consume(line, *, print_output=False, tools_only=False):
         nonlocal count
-        if line.startswith(WIRE_PREFIX) and web_ui_preview:
+        if line.startswith(WIRE_PREFIX) and record_dashboard:
             if not receive_attachment(attempt, line):
                 print("Could not receive a Web UI tool image.", file=sys.stderr, flush=True)
         elif line.startswith(EVENT_PREFIX):
@@ -482,10 +512,10 @@ def run_episode(sim, root, manifest, episode, model_port, vdm_port, token, gpu, 
                     count = record_event(attempt, count, event, prefix,
                                          recorder=preview.recorder if preview is not None else None)
             except (OSError, KeyError, TypeError, ValueError):
-                if not web_ui_preview:
+                if not record_dashboard:
                     raise
                 print("Could not capture Web UI event.", file=sys.stderr, flush=True)
-        elif line.startswith(STATE_PREFIX) and web_ui_preview and not tools_only:
+        elif line.startswith(STATE_PREFIX) and record_dashboard and not tools_only:
             state = line[len(STATE_PREFIX):].strip()
             if preview is not None and state in {"running", "finishing"}:
                 preview.transition(state)
@@ -651,8 +681,12 @@ def main():
                               help="Attach to a running A800 loopback endpoint instead of starting one.")
     a800_service.add_argument("--a800-max-model-len", type=int, metavar="TOKENS",
                               help="Context limit for a new A800 service. Defaults to 65536 tokens.")
-    parser.add_argument("--web-ui-preview", action="store_true", help="Also record new attempts for the React UI preview.")
-    parser.add_argument("--dashboard-port", type=int, default=8120)
+    parser.add_argument("--no-dashboard-recording", action="store_false", dest="record_dashboard",
+                        help="Omit structured dashboard events and tool attachments for this invocation.")
+    parser.add_argument("--legacy-dashboard", action="store_true",
+                        help="Use the legacy dashboard interface while continuing to record attempts.")
+    parser.add_argument("--dashboard-port", type=int, default=DASHBOARD_PORT,
+                        help=f"Local dashboard port (default {DASHBOARD_PORT}).")
     parser.add_argument("--site-config", type=Path, help="TOML machine settings. See configs/tron2.example.toml.")
     parser.add_argument("--runs-dir", type=Path, help="Local TRON2 result directory.")
     parser.add_argument("--sim-host", help="Simulation host SSH alias. Defaults to 4090w.")
@@ -667,9 +701,8 @@ def main():
     parser.add_argument("--a800-base", type=PurePosixPath,
                         help="Inference host workspace path (or CAPX_A800_BASE). Defaults to its home directory.")
     args = parser.parse_args()
-    if args.web_ui_preview:
-        signal.signal(signal.SIGTERM, signal.default_int_handler)
-        signal.signal(signal.SIGHUP, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    signal.signal(signal.SIGHUP, signal.default_int_handler)
     apply_site_config(parser, args)
     if args.a800_base is None and (a800_base := os.environ.get("CAPX_A800_BASE")):
         args.a800_base = PurePosixPath(a800_base)
@@ -789,11 +822,18 @@ def run(root, manifest, args):
     queued = {}
     failure_stage = "dashboard_start_failed"
     try:
-        if args.web_ui_preview:
+        if args.record_dashboard:
             for episode in pending:
                 queued[episode["id"]] = queue_preview(root, episode, manifest["settings"])
-        dashboard(root, args.dashboard_port, seen)
-        print(f"Run {root.name}\nDashboard {episode_url(args.dashboard_port, root, seen)}", flush=True)
+        dashboard(root, args.dashboard_port, legacy=args.legacy_dashboard)
+        first_attempt = queued[seen["id"]][0] if seen["id"] in queued else None
+        url = episode_url(args.dashboard_port, root, seen, attempt=first_attempt, legacy=args.legacy_dashboard)
+        print(f"Run {root.name}\nDashboard {url}", flush=True)
+        for episode in pending[1:]:
+            if episode["id"] in queued:
+                attempt = queued[episode["id"]][0]
+                url = episode_url(args.dashboard_port, root, episode, attempt=attempt, legacy=args.legacy_dashboard)
+                print(f"  Queued {episode['id']} · {url}", flush=True)
         if not pending:
             print("All episodes have archived results and videos. No remote work started.", flush=True)
             return
@@ -832,12 +872,14 @@ def run(root, manifest, args):
                                    vdm_model=vdm_model, source_provenance=source_provenance,
                                    reuse_verified_vision=endpoint in verified_vision,
                                    manifest_lock=manifest_lock, wait_for_gpu=args.workers is not None, stop=stop,
-                                   web_ui_preview=args.web_ui_preview, queued=queued.get(episode["id"]))
+                                   record_dashboard=args.record_dashboard, queued=queued.get(episode["id"]),
+                                   dashboard_port=args.dashboard_port, legacy_dashboard=args.legacy_dashboard)
 
             def report(episode):
                 with manifest_lock:
                     write_report(root, manifest)
-                print(f"  {episode['state']} · {episode_url(args.dashboard_port, root, episode)}", flush=True)
+                url = episode_url(args.dashboard_port, root, episode, legacy=args.legacy_dashboard)
+                print(f"  {episode['state']} · {url}", flush=True)
 
             failure_stage = "vision_preflight_failed"
             preflight_tiers = tiers if parallel_gpus else tiers & shared_vision_tiers

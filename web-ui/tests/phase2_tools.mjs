@@ -1,4 +1,4 @@
-// After building the frontend, serve the selected records with capx.web.preview
+// After building the frontend, serve the selected records with capx.web.dashboard
 // on a dedicated loopback port. Both attempt IDs are the IDs served by the preview.
 // Usage: node web-ui/tests/phase2_tools.mjs URL COMPLETED_ID FAILED_ID [OUTPUT_DIR]
 import assert from 'node:assert/strict';

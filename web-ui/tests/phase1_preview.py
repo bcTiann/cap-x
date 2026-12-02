@@ -25,8 +25,8 @@ sys.path.insert(0, str(CHECKOUT))
 
 from capx.cli.tron2_lifecycle import PreviewAttempt
 from capx.utils.experiment_paths import experiments_root
-from capx.web.dashboard import run_entries
-from capx.web.preview import DIST, PreviewHandler
+from capx.web.dashboard_legacy import run_entries
+from capx.web.dashboard import DIST, DashboardHandler
 from capx.web.records import AttemptRecorder
 
 
@@ -94,7 +94,7 @@ def main():
         cancelled = PreviewAttempt(path_for("cancelled-queue"), fixture, "cancelled-queue", **fields)
         cancelled.finish("cancelled", reason="cancelled")
         unknown = AttemptRecorder(path_for("unknown"), fixture, "unknown", **fields, state="unknown")
-        handler = partial(PreviewHandler, runs_dir=runs, archive_roots=(archive,), evaluation_dir=evaluation)
+        handler = partial(DashboardHandler, runs_dir=runs, archive_roots=(archive,), evaluation_dir=evaluation)
         with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
             config = output / "fixtures.json"
             config.write_text(json.dumps({

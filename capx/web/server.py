@@ -22,6 +22,8 @@ from fastapi.staticfiles import StaticFiles
 from capx.llm.client import ModelRequestOptions
 from capx.utils.trial_config import resolve_trial_config
 from capx.web.async_trial_runner import LaunchArgsCompat, run_trial_async
+from capx.web.dashboard_history import local_asset
+from capx.web.frontend import frontend_dist
 from capx.web.models import (
     ConfigListResponse,
     LoadConfigRequest,
@@ -443,21 +445,20 @@ def create_app(
     # ========================================================================
 
     # Check if built frontend exists
-    frontend_dist = Path(__file__).parent.parent.parent / "web-ui" / "dist"
-    if frontend_dist.exists():
-        app.mount("/assets", StaticFiles(directory=frontend_dist / "assets"), name="assets")
+    dist = frontend_dist()
+    if (dist / "index.html").is_file():
+        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
 
         @app.get("/")
         async def serve_frontend():
-            return FileResponse(frontend_dist / "index.html")
+            return FileResponse(dist / "index.html")
 
         @app.get("/{path:path}")
         async def serve_frontend_routes(path: str):
             # Try to serve static file, otherwise serve index.html for SPA routing
-            file_path = frontend_dist / path
-            if file_path.exists() and file_path.is_file():
-                return FileResponse(file_path)
-            return FileResponse(frontend_dist / "index.html")
+            if (asset := local_asset(dist, path)) is not None:
+                return FileResponse(asset)
+            return FileResponse(dist / "index.html")
 
     return app
 

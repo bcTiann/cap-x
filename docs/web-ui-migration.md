@@ -102,18 +102,8 @@ web-ui/tests/                    # 浏览器验收
 
 首个可交付不是全量大改，而是：**同一个新试次，从真实记录流走到 React 时间线和相机栏，且关闭采集与打开采集的行为对照一致。** 这个通过后再扩展批次交互。
 
-## 本地预览：第一个可运行版本
+## 当前入口
 
-目前只对显式带 `--web-ui-preview` 的**新** TRON2 尝试记录新协议，旧入口不变。Mac 和 4090w 的工作区必须先同步同一版本，再使用该标记。不要在运行中的批次上切换源码。
+正式批次监控与显式回退命令见 [TRON2 启动与看板](tron2-runner.md#输出与看板)。新版通过 `python3 -m capx.web.dashboard` 默认监听 8120，TRON2 启动器默认开启结构化记录。官方单试次交互继续通过 `python -m capx.envs.launch --web-ui True` 提供，默认监听 8200。
 
-```sh
-cd ~/Cap-X
-(cd web-ui && npm ci && npm run build)
-python3 -m capx.web.preview --port 8121
-# 另一个终端：在原来的 python3 -m capx.cli.tron2 命令末尾加 --web-ui-preview
-# 使用了非默认 --runs-dir 时，预览和 launcher 使用同一个目录。
-```
-
-预览以 Mac 接收时间排事件和记录 attempt 总耗时；不是 GPU 计时。相机为已有的一路实时缩略图、每个 attempt 附最终录像。模型请求仍走原传输；新观测仅复制既有事件、记录执行边界和原 logger 的步骤，不回流到模型。原版 Web 入口和生产 Dashboard 作为迁移前版本保留；预览不是第二套正式看板。
-
-本阶段本地检查覆盖：固定模型 SSE 回放驱动真实共享循环（替身环境，不启动真机/仿真服务）、比较请求和执行结果、原样工具日志、游标分页和试次隔离、媒体 HTTP Range、Chrome 浏览器的分屏键盘交互/相机弹窗/工具详情/尝试切换。尚未验收：远端真实双机链路、完整阶段计时和回放时间轴、非 TRON2 正式录制入口、最终删除旧代码。
+本文前面的内容保留早期设计。入口、历史档案和交互代码的最终保留范围以 [分阶段实施方案](dashboard-implementation-plan.md) 为准。

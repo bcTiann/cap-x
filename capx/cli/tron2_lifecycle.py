@@ -1,4 +1,4 @@
-"""Write opt-in preview lifecycle records for a local TRON2 launcher."""
+"""Write dashboard attempt lifecycle records for a local TRON2 launcher."""
 
 from datetime import datetime, timezone
 import fcntl

@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from capx.web.dashboard import run_entries
+from capx.web.dashboard_legacy import run_entries
 from capx.web.preview_history import history_attempts
 from capx.web.records import AttemptRecorder
 

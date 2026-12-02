@@ -11,7 +11,7 @@ import re
 
 from capx.utils.experiment_paths import experiments_root
 from capx.web.attempt_state import has_scored_result
-from capx.web.dashboard import COMPONENT, manifest_episodes
+from capx.web.dashboard_legacy import COMPONENT, manifest_episodes
 from capx.web.dashboard_history import artifact_history, local_asset, read_json, recorded_trials, trial_directory
 from capx.web.dashboard_instrumentation import _redact
 from capx.web.records import DIRECTORY, TERMINAL_STATES, VERSION

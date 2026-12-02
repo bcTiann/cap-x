@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 
 from capx.cli.tron2_episode import PREFIX, forward, tool_attachment_publisher
 from capx.web.dashboard_instrumentation import trace_evaluation
-from capx.web.preview import PreviewHandler
+from capx.web.dashboard import DashboardHandler
 from capx.web.preview_history import history_attempts
 from capx.web.records import AttemptRecorder
 from capx.web.tool_attachments import (
@@ -127,7 +127,7 @@ class ToolAttachmentsTest(unittest.TestCase):
             self.assertIsNone(entry.asset(f"attachments/../attachments/{NAME}"))
             symlink = other / "attachments"
             symlink.symlink_to(path / "attachments", target_is_directory=True)
-            handler = partial(PreviewHandler, runs_dir=live, archive_roots=(archive,))
+            handler = partial(DashboardHandler, runs_dir=live, archive_roots=(archive,))
             with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
                 thread = Thread(target=server.serve_forever, daemon=True)
                 thread.start()

@@ -26,7 +26,7 @@ sys.path.insert(0, str(CHECKOUT))
 
 from capx.cli.tron2_lifecycle import PreviewAttempt
 from capx.utils.experiment_paths import experiments_root
-from capx.web.preview import DIST, PreviewHandler
+from capx.web.dashboard import DIST, DashboardHandler
 from capx.web.records import AttemptRecorder
 
 
@@ -115,7 +115,7 @@ def main():
         model_message(slow, "stale-cross-attempt", 1)
         slow.finish("complete", {"trial": 1, "seed": 3, "reward": 0, "task_completed": False})
 
-        class Fixtures(PreviewHandler):
+        class Fixtures(DashboardHandler):
             def handle_get(self, include_body):
                 path = unquote(urlsplit(self.path).path)
                 if path == f"/api/attempts/{slow.ids['attemptId']}/events":

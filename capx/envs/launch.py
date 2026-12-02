@@ -32,6 +32,7 @@ from capx.utils.trial_config import (
     programmatic_overrides,
     resolve_trial_config,
 )
+from capx.web.frontend import frontend_dist
 
 os.environ.setdefault("MUJOCO_GL", "egl")
 
@@ -48,22 +49,21 @@ def _ensure_frontend_built() -> None:
 
     project_root = Path(__file__).resolve().parent.parent.parent
     webui_dir = project_root / "web-ui"
-    dist_dir = webui_dir / "dist"
+    dist_dir = frontend_dist()
 
-    if not webui_dir.exists():
+    if not webui_dir.is_dir():
         print("[web-ui] web-ui/ directory not found — skipping frontend build")
         return
 
-    needs_build = not dist_dir.exists()
+    entries = (dist_dir / "index.html", dist_dir / "preview.html")
+    needs_build = not all(path.is_file() for path in entries)
     if not needs_build:
-        dist_mtime = (dist_dir / "index.html").stat().st_mtime if (dist_dir / "index.html").exists() else 0
-        for src_file in (webui_dir / "src").rglob("*"):
-            if src_file.is_file() and src_file.stat().st_mtime > dist_mtime:
-                needs_build = True
-                break
-        pkg_json = webui_dir / "package.json"
-        if pkg_json.exists() and pkg_json.stat().st_mtime > dist_mtime:
-            needs_build = True
+        dist_mtime = min(path.stat().st_mtime for path in entries)
+        sources = (*webui_dir.glob("*.html"), webui_dir / "vite.config.ts", webui_dir / "package.json")
+        needs_build = any(
+            path.is_file() and path.stat().st_mtime > dist_mtime
+            for path in (*sources, *(webui_dir / "src").rglob("*"))
+        )
 
     if not needs_build:
         return

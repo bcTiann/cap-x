@@ -1,9 +1,10 @@
-"""Opt-in TRON2 producer lifecycle tests with no simulator, SSH, or GPU."""
+"""TRON2 dashboard producer lifecycle tests with no simulator, SSH, or GPU."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import fcntl
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,9 +14,11 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 from capx.cli import tron2, tron2_episode
 from capx.cli.tron2_lifecycle import PreviewAttempt
+from capx.web.dashboard_contract import DASHBOARD_PORT, dashboard_identity
 
 
 def metadata(attempt):
@@ -117,6 +120,7 @@ from pathlib import Path
 import sys
 from threading import Event
 from capx.cli.tron2_lifecycle import PreviewAttempt
+from capx.web.dashboard_contract import DASHBOARD_PORT, dashboard_identity
 
 attempt = Path(sys.argv[1])
 preview = PreviewAttempt(attempt, "batch", "seed-3", seed=3,
@@ -147,12 +151,12 @@ Event().wait()
         self.manifest["episodes"].append(second)
         attempts = [self.attempt(), self.root / "episodes" / "seed-4" / "attempt-001"]
 
-        def fail_dashboard(*_):
+        def fail_dashboard(*_, **kwargs):
             self.assertEqual([metadata(attempt)["state"] for attempt in attempts], ["queued", "queued"])
             self.assertTrue(all(not available_lock(attempt) for attempt in attempts))
             raise OSError("route unavailable")
 
-        args = SimpleNamespace(web_ui_preview=True, dashboard_port=8120)
+        args = SimpleNamespace(record_dashboard=True, dashboard_port=DASHBOARD_PORT, legacy_dashboard=False)
         with patch.object(tron2, "dashboard", side_effect=fail_dashboard):
             with self.assertRaisesRegex(OSError, "route unavailable"):
                 tron2.run(self.root, self.manifest, args)
@@ -162,7 +166,7 @@ Event().wait()
     def test_ssh_spawn_failure_has_terminal_attempt(self):
         with patch.object(tron2.subprocess, "Popen", side_effect=OSError("spawn failed")) as spawn:
             with self.assertRaisesRegex(OSError, "spawn failed"):
-                self.launch(web_ui_preview=True)
+                self.launch()
         self.assertIn("--web-ui-forward-only", spawn.call_args.args[0])
         self.assertEqual(attempt_states(self.attempt()), ["queued", "error"])
         self.assertTrue(available_lock(self.attempt()))
@@ -188,7 +192,7 @@ Event().wait()
         with patch.object(tron2.subprocess, "Popen", return_value=process), patch.object(
             tron2, "download", side_effect=download,
         ):
-            self.assertEqual(self.launch(web_ui_preview=True), ("coding",))
+            self.assertEqual(self.launch(), ("coding",))
         self.assertEqual(attempt_states(self.attempt()), ["queued", "running", "finishing", "complete"])
         self.assertTrue(available_lock(self.attempt()))
         self.assertEqual(self.episode["state"], "complete")
@@ -199,7 +203,7 @@ Event().wait()
             tron2, "download", side_effect=OSError("transfer failed"),
         ):
             with self.assertRaisesRegex(OSError, "transfer failed"):
-                self.launch(web_ui_preview=True)
+                self.launch()
         self.assertEqual(attempt_states(self.attempt()), ["queued", "running", "finishing", "error"])
         self.assertTrue(available_lock(self.attempt()))
 
@@ -208,7 +212,7 @@ Event().wait()
         with patch.object(tron2.subprocess, "Popen", return_value=process), patch.object(
             tron2, "download",
         ):
-            self.launch(web_ui_preview=True)
+            self.launch()
         record = metadata(self.attempt())
         self.assertEqual(attempt_states(self.attempt()), ["queued", "running", "unknown"])
         self.assertEqual(record["reason"], "connection_lost")
@@ -227,7 +231,7 @@ Event().wait()
             tron2, "download",
         ), patch.object(tron2, "episode_lines", cancel):
             with self.assertRaises(KeyboardInterrupt):
-                self.launch(web_ui_preview=True)
+                self.launch()
         self.assertTrue(stdin.closed)
         self.assertEqual(attempt_states(self.attempt()), ["queued", "running", "finishing", "interrupted"])
         self.assertTrue(available_lock(self.attempt()))
@@ -246,17 +250,17 @@ Event().wait()
         with patch.object(tron2, "download", side_effect=recover), patch.object(
             tron2.subprocess, "Popen",
         ) as spawn:
-            self.assertEqual(self.launch(web_ui_preview=True), ())
+            self.assertEqual(self.launch(), ())
         spawn.assert_not_called()
         self.assertEqual(old.joinpath("untouched.txt").read_text(), "archive")
         self.assertEqual(self.episode["active_attempt"], old.relative_to(self.root).as_posix())
         self.assertEqual(attempt_states(self.attempt(2)), ["queued", "interrupted"])
 
-    def test_no_preview_preserves_legacy_launch(self):
+    def test_explicit_recording_opt_out_preserves_uninstrumented_launch(self):
         with patch.object(tron2.subprocess, "Popen", return_value=self.channel()) as spawn, patch.object(
             tron2, "download",
         ):
-            self.launch()
+            self.launch(record_dashboard=False)
         command = spawn.call_args.args[0]
         self.assertNotIn("--web-ui-forward-only", command)
         self.assertNotIn("--web-ui-preview", command)
@@ -290,6 +294,123 @@ Event().wait()
         self.assertTrue(available_lock(attempt))
         self.assertEqual((attempt / "evaluation" / "video.mp4").read_bytes(), b"fixture video")
         self.assertIn("ended_at", json.loads((attempt / "launch_status.json").read_text()))
+
+
+    def test_recording_switch_only_changes_remote_observation_environment(self):
+        def worker(label, forward_only):
+            attempt = self.root / label
+            args = SimpleNamespace(
+                attempt=attempt, repo=self.root, wait_for_gpu=False, web_ui_preview=False,
+                web_ui_forward_only=forward_only, web_ui_attempt_id="batch:seed-3:attempt-001",
+                tier="M2", task="cube-stack", variant="v2", seed=3, blocks=8, jitter=0.02,
+                vdm_model=None, vdm_port=0, model=tron2.MODEL, model_port=12345,
+                gpu="0", runtime=self.root, python=Path("/fixture"), sdk=Path("/fixture"),
+                vendor=Path("/fixture"), fixture=Path("/fixture"), reuse_verified_vision=True,
+            )
+
+            @contextmanager
+            def reserve(*_args, **_options):
+                yield "0"
+
+            with patch.dict(os.environ, {"CAPX_WEB_V1": "1", "CAPX_WEB_ATTEMPT_ID": "stale"}), patch.object(
+                tron2_episode, "reserve_gpu", reserve,
+            ), patch.object(tron2_episode.subprocess, "Popen",
+                            return_value=Mock(returncode=0, poll=Mock(return_value=0))) as start:
+                self.assertEqual(tron2_episode.run(args), 0)
+            command = start.call_args.args[0]
+            env = start.call_args.kwargs["env"]
+            self.assertEqual(command[command.index("--model") + 1], tron2.MODEL)
+            self.assertEqual(command[command.index("--max-tokens") + 1], "8192")
+            self.assertEqual(command[command.index("--thinking-mode") + 1], "thinking_on")
+            return [item.replace(str(attempt), "$ATTEMPT") for item in command], env
+
+        on_command, on_env = worker("record", True)
+        off_command, off_env = worker("baseline", False)
+        self.assertEqual(on_command, off_command)
+        self.assertEqual(on_env.pop("CAPX_WEB_V1"), "1")
+        self.assertEqual(on_env.pop("CAPX_WEB_ATTEMPT_ID"), "batch:seed-3:attempt-001")
+        self.assertEqual(on_env, off_env)
+
+    def test_retry_keeps_failed_id_and_reports_new_attempt_url(self):
+        failed = self.attempt()
+        failed.mkdir(parents=True)
+        old_status = failed / "launch_status.json"
+        old_status.write_text('{"exit_code": 1, "reason": "evaluation_failed"}')
+        self.episode["active_attempt"] = failed.relative_to(self.root).as_posix()
+
+        def download(_sim, _remote, attempt):
+            if attempt != failed:
+                finalized_result(attempt)
+                (attempt / "launch_status.json").write_text('{"exit_code": 0}')
+
+        with redirect_stdout(io.StringIO()) as out, patch.object(
+            tron2.subprocess, "Popen", return_value=self.channel("running", "finishing"),
+        ), patch.object(tron2, "download", side_effect=download):
+            self.launch(dashboard_port=18120)
+        self.assertIn("http://127.0.0.1:18120/?attempt=batch:seed-3:attempt-002", out.getvalue())
+        self.assertEqual(json.loads(old_status.read_text())["exit_code"], 1)
+        self.assertEqual(attempt_states(self.attempt(2)), ["queued", "running", "finishing", "complete"])
+
+
+class DashboardLaunchTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name) / "batch"
+        self.root.mkdir()
+
+    def test_matching_server_is_reused_without_spawning(self):
+        identity = dashboard_identity(self.root.parent)
+        with patch.object(tron2, "from_http", return_value=identity) as get, patch.object(
+            tron2.subprocess, "Popen",
+        ) as spawn:
+            tron2.dashboard(self.root, DASHBOARD_PORT)
+        get.assert_called_once_with("http://127.0.0.1:8120/health")
+        spawn.assert_not_called()
+
+    def test_foreign_or_wrong_root_servers_are_not_replaced(self):
+        for foreign in (
+            dashboard_identity(self.root), dashboard_identity(self.root.parent, legacy=True), None,
+            HTTPError("http://127.0.0.1:8120/health", 404, "not found", None, None),
+        ):
+            with self.subTest(foreign=foreign), patch.object(tron2, "from_http") as get, patch.object(
+                tron2.subprocess, "Popen",
+            ) as spawn:
+                if isinstance(foreign, BaseException):
+                    get.side_effect = foreign
+                else:
+                    get.return_value = foreign
+                with self.assertRaisesRegex(RuntimeError, "different dashboard protocol, experiment root"):
+                    tron2.dashboard(self.root, DASHBOARD_PORT)
+                spawn.assert_not_called()
+
+    def test_requested_port_starts_same_root_and_explicit_legacy_mode(self):
+        identity = dashboard_identity(self.root.parent, legacy=True)
+        with patch.object(tron2, "from_http", side_effect=[URLError(ConnectionRefusedError()), identity]) as get, patch.object(
+            tron2.subprocess, "Popen", return_value=Mock(),
+        ) as spawn:
+            tron2.dashboard(self.root, 18120, legacy=True)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(spawn.call_args.args[0], [
+            sys.executable, "-m", "capx.web.dashboard", "--runs-dir", identity["runs_dir"], "--port", "18120", "--legacy",
+        ])
+
+    def test_default_cli_records_and_cutover_choices_are_explicit(self):
+        options = [
+            "tron2", "--runs-dir", str(self.root.parent),
+            *(item for option in tron2.SIM_PATHS for item in ("--" + option.replace("_", "-"), "/fixture/" + option)),
+        ]
+        for extra, expected in [
+            (["--run-id", "default"], (True, False, 8120)),
+            (["--run-id", "fallback", "--legacy-dashboard", "--dashboard-port", "18120"], (True, True, 18120)),
+            (["--run-id", "baseline", "--no-dashboard-recording"], (False, False, 8120)),
+        ]:
+            with self.subTest(expected=expected), patch.object(sys, "argv", options + extra), patch.object(
+                tron2, "run",
+            ) as run:
+                tron2.main()
+            args = run.call_args.args[2]
+            self.assertEqual((args.record_dashboard, args.legacy_dashboard, args.dashboard_port), expected)
 
 
 if __name__ == "__main__":

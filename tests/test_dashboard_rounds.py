@@ -174,17 +174,20 @@ class RoundHarnessTest(TestCase):
                             observer=observe if observe_enabled else None,
                         ),
                     }, "{executed_code}\n{console_stdout}\n{console_stderr}")
-            return calls, executed, result, unpack(stream)
+            response_log, = root.glob("*/all_responses.json")
+            finish = json.loads(response_log.read_text())[-1]["decision"]
+            return calls, executed, result, unpack(stream), finish
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             observed_root, legacy_root = root / "observed", root / "legacy"
             observed_root.mkdir()
             legacy_root.mkdir()
-            legacy_calls, legacy_steps, legacy, _ = run(legacy_root, False)
-            observed_calls, observed_steps, observed, events = run(observed_root, True)
+            legacy_calls, legacy_steps, legacy, _, legacy_finish = run(legacy_root, False)
+            observed_calls, observed_steps, observed, events, observed_finish = run(observed_root, True)
         self.assertEqual(observed_calls, legacy_calls)
         self.assertEqual(observed_steps, legacy_steps)
+        self.assertEqual((legacy_finish, observed_finish), ("finish", "finish"))
         for key in ("success", "reward", "task_completed", "terminated", "truncated", "sandbox_rc",
                     "num_finishes", "num_regenerations", "num_code_blocks"):
             self.assertEqual(getattr(legacy, key), getattr(observed, key))
