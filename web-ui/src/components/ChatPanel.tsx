@@ -6,8 +6,9 @@ import { ChatInput } from './ChatInput';
 interface ChatPanelProps {
   messages: ChatMessage[];
   state: SessionState;
-  onSendMessage: (text: string) => void;
-  onResume: () => void;
+  connected: boolean;
+  onSendMessage: (text: string) => boolean;
+  onResume: () => boolean;
   taskPrompt: string | null;
 }
 
@@ -16,6 +17,7 @@ export function ChatPanel({
   state,
   onSendMessage,
   onResume,
+  connected,
   taskPrompt,
 }: ChatPanelProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -31,7 +33,7 @@ export function ChatPanel({
     }
   }, [messages]);
 
-  const canInput = state === 'awaiting_user_input';
+  const canInput = connected && state === 'awaiting_user_input';
 
   const taskLines = taskPrompt?.split('\n') || [];
   const charCount = taskPrompt?.length || 0;
@@ -135,6 +137,8 @@ export function ChatPanel({
           placeholder={
             canInput
               ? 'Type your feedback...'
+              : state === 'awaiting_user_input'
+              ? 'Waiting for the connection to return…'
               : state === 'running'
               ? 'Model is generating...'
               : 'Waiting for trial to start...'

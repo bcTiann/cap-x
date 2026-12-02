@@ -3,33 +3,42 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import copy
 from contextvars import copy_context
-import gc
+import io
 import logging
 import os
-import threading
+import re
+from threading import Event
 import time
 from dataclasses import dataclass
 from typing import Any
 
+from PIL import Image
+
 from capx.envs.configs.instantiate import instantiate
+from capx.envs.tasks.base import interactive_env_factory
 from capx.llm.client import (
     VLM_MODELS,
     ModelQueryArgs,
+    ModelRequestOptions,
     query_model as _query_model,
     query_model_streaming as _query_model_streaming,
 )
 from capx.utils.launch_utils import (
     TrialSummary,
     _build_multi_turn_decision_prompt,
+    _build_multi_turn_decision_prompt_legacy,
     _extract_code,
-    _get_visual_feedback,
     _parse_multi_turn_decision,
     _save_trial_artifacts,
 )
 from capx.utils.video_utils import _write_video
 from capx.web.models import (
+    CameraFrameEvent,
     CodeExecutionResultEvent,
     CodeExecutionStartEvent,
     DecisionType,
@@ -43,7 +52,6 @@ from capx.web.models import (
     ModelStreamingStartEvent,
     ModelThinkingEvent,
     SessionState,
-    StateUpdateEvent,
     ThinkingPhase,
     TrialCompleteEvent,
     UserPromptRequestEvent,
@@ -51,11 +59,13 @@ from capx.web.models import (
     WSEventBase,
 )
 from capx.utils import execution_logger
-from capx.web.session_manager import Session
+from capx.web.session_manager import ExecutionInterrupted, Session
+from capx.web.session_services import ServiceStartupError
 
 logger = logging.getLogger(__name__)
 
 MULTITURN_LIMIT = 30
+CAMERA_INTERVAL_SECONDS = 0.35
 
 
 @dataclass
@@ -74,6 +84,9 @@ class LaunchArgsCompat:
     visual_differencing_model: str | None
     visual_differencing_model_server_url: str | None
     visual_differencing_model_api_key: str | None
+    request_options: ModelRequestOptions | None = None
+    visual_differencing_request_options: ModelRequestOptions | None = None
+    use_legacy_multi_turn_decision_prompt: bool | None = None
 
 
 async def _run_execution_block(session, run_in_env_thread, block_index, execute, code, timeout):
@@ -124,9 +137,185 @@ async def _run_execution_block(session, run_in_env_thread, block_index, execute,
 
 
 async def run_trial_async(session: Session, args: LaunchArgsCompat) -> TrialSummary | None:
-    """Run one interactive trial with isolated tool history."""
-    with execution_logger.execution_session(session.session_id):
-        return await _run_trial_async(session, args)
+    """Run a trial and publish its terminal state after releasing owned resources."""
+    try:
+        if session.api_servers and session.services is None:
+            raise RuntimeError("The trial has configured services but no service manager")
+        services = (session.services.acquire(session.api_servers, cancel_event=session.cancel_event)
+                    if session.services is not None else nullcontext())
+        async with services:
+            with execution_logger.execution_session(session.session_id):
+                summary = await _run_trial_async(session, args)
+        if session.cancel_event.is_set():
+            raise asyncio.CancelledError
+    except (asyncio.CancelledError, ExecutionInterrupted, KeyboardInterrupt):
+        await session.set_state(SessionState.STOPPED)
+        return None
+    except Exception as error:
+        logger.exception("Interactive trial failed")
+        message = ("A required auxiliary service could not start. See server logs for details."
+                   if isinstance(error, ServiceStartupError)
+                   else f"Trial failed ({type(error).__name__}). See server logs for details.")
+        await session.emit(ErrorEvent(session_id=session.session_id, message=message, recoverable=True))
+        await session.set_state(SessionState.ERROR)
+        return None
+
+    await session.emit(TrialCompleteEvent(
+        session_id=session.session_id,
+        success=summary.success,
+        total_reward=summary.reward,
+        task_completed=summary.task_completed,
+        model_finished=summary.num_finishes > 0,
+        termination_reason=session.termination_reason,
+        num_regenerations=summary.num_regenerations,
+        num_code_blocks=summary.num_code_blocks,
+        summary=summary.log,
+    ))
+    await session.set_state(SessionState.COMPLETE)
+    return summary
+
+
+def _render_frame(env):
+    try:
+        return env.render() if hasattr(env, "render") else None
+    except Exception:
+        logger.debug("Environment camera render failed", exc_info=True)
+        return None
+
+
+def _encode_frame(frame):
+    if frame is None:
+        return None
+    try:
+        image = Image.fromarray(frame)
+        with io.BytesIO() as buffer:
+            image.save(buffer, format="png")
+            data = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+        return image, data
+    except (OSError, TypeError, ValueError):
+        logger.debug("Environment camera frame unavailable", exc_info=True)
+        return None
+
+
+async def _send_camera(session, encoded):
+    await session.emit(CameraFrameEvent(session_id=session.session_id, source="simulation",
+                                        status="ready", image_base64=encoded[1]))
+
+
+async def _publish_camera(session, frame):
+    encoded = await asyncio.to_thread(_encode_frame, frame)
+    if encoded is not None:
+        await _send_camera(session, encoded)
+    return encoded
+
+
+def _start_live_camera(session, low_level):
+    if not hasattr(low_level, "on_frame") or low_level.on_frame is not None:
+        return None
+
+    loop = asyncio.get_running_loop()
+    pending: asyncio.Queue = asyncio.Queue(maxsize=1)
+    last_capture = float("-inf")
+    closed = False
+
+    def offer(block, frame):
+        if closed:
+            return
+        if pending.full():
+            pending.get_nowait()
+        pending.put_nowait((block, frame))
+
+    def observe(frame):
+        nonlocal last_capture
+        now = time.monotonic()
+        if not closed and session.execution_thread_id is not None and now - last_capture >= CAMERA_INTERVAL_SECONDS:
+            last_capture = now
+            loop.call_soon_threadsafe(offer, session.current_block_index, frame)
+
+    async def publish():
+        while True:
+            block, frame = await pending.get()
+            encoded = await asyncio.to_thread(_encode_frame, frame)
+            if (encoded is not None and not closed and session.execution_thread_id is not None
+                    and block == session.current_block_index and not session.cancel_event.is_set()):
+                await _send_camera(session, encoded)
+
+    sender = asyncio.create_task(publish())
+    low_level.on_frame = observe
+
+    async def stop():
+        nonlocal closed
+        closed = True
+        if low_level.on_frame is observe:
+            low_level.on_frame = None
+        sender.cancel()
+        await asyncio.gather(sender, return_exceptions=True)
+
+    return stop
+
+
+async def _stream_model_response(session, args, prompt):
+    """Transfer chunks in producer order and drop stale output on cancellation."""
+    loop = asyncio.get_running_loop()
+    pending: asyncio.Queue = asyncio.Queue()
+    closed = Event()
+
+    def offer(item):
+        if not closed.is_set():
+            pending.put_nowait(item)
+
+    def produce():
+        response = None
+        try:
+            response = _query_model_streaming(args, prompt)
+            for chunk in response:
+                if closed.is_set():
+                    break
+                loop.call_soon_threadsafe(offer, chunk)
+        except Exception as error:
+            if not closed.is_set():
+                loop.call_soon_threadsafe(offer, error)
+        finally:
+            try:
+                if (close := getattr(response, "close", None)) is not None:
+                    close()
+            finally:
+                if not closed.is_set():
+                    loop.call_soon_threadsafe(offer, None)
+
+    worker = loop.run_in_executor(None, produce)
+    content, reasoning = "", None
+    try:
+        while (chunk := await pending.get()) is not None:
+            if isinstance(chunk, Exception):
+                raise chunk
+            if chunk["type"] == "content_delta":
+                await session.emit(ModelStreamingDeltaEvent(
+                    session_id=session.session_id, content_delta=chunk["content"],
+                ))
+            elif chunk["type"] == "reasoning_delta":
+                await session.emit(ModelStreamingDeltaEvent(
+                    session_id=session.session_id, reasoning_delta=chunk["content"],
+                ))
+            elif chunk["type"] == "done":
+                content, reasoning = chunk["content"], chunk.get("reasoning")
+        await worker
+        return content, reasoning
+    finally:
+        closed.set()
+
+
+def _close_environment(session):
+    env = session.env
+    if env is None:
+        return
+    try:
+        close = getattr(env, "close", None) or getattr(env, "shutdown", None)
+        if close is not None:
+            close()
+    finally:
+        session.env = None
+        session.viser_port = None
 
 
 async def _run_trial_async(
@@ -154,50 +343,30 @@ async def _run_trial_async(
     def is_cancelled() -> bool:
         return session.cancel_event.is_set()
 
+    env_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="env")
+    loop = asyncio.get_running_loop()
+
+    async def run_in_env_thread(func, *args):
+        return await loop.run_in_executor(env_executor, func, *args)
+
+    def open_environment():
+        env = instantiate(interactive_env_factory(session.env_factory))
+        session.env = env
+        session.visualization_mode = getattr(env, "visualization_mode", "camera")
+        if session.visualization_mode == "viser":
+            session.viser_port = getattr(env, "viser_port", None)
+        return env
+
+    stop_live_camera = None
+
     try:
-        # Wait for WebSocket connection before proceeding
-        # This ensures early events aren't lost
-        logger.info(f"Waiting for WebSocket connection for session {session.session_id}")
-        for _ in range(50):  # Wait up to 5 seconds
-            if session.websockets:
-                logger.info(f"WebSocket connected for session {session.session_id}")
-                break
-            await asyncio.sleep(0.1)
-        else:
-            logger.warning(f"No WebSocket connected after 5s for session {session.session_id}")
-
-        # Update state
-        session.state = SessionState.RUNNING
-        await emit(StateUpdateEvent(
-            session_id=session.session_id,
-            state=SessionState.RUNNING,
-        ))
-
-        # Instantiate environment
+        await session.set_state(SessionState.RUNNING)
         await emit(EnvironmentInitEvent(
             session_id=session.session_id,
             status="starting",
             message="Initializing environment...",
         ))
-        # Force enable_render and viser for the web UI so users get 3D visualization
-        if "cfg" in session.env_factory:
-            session.env_factory["cfg"]["enable_render"] = True
-            session.env_factory["cfg"]["viser_debug"] = True
-
-        # Use a single-worker thread pool for ALL env operations so that MuJoCo's
-        # thread-local osmesa GL context is always available for rendering.
-        import concurrent.futures
-        env_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="env")
-        loop = asyncio.get_running_loop()
-
-        async def run_in_env_thread(func, *args):
-            return await loop.run_in_executor(env_executor, func, *args)
-
-        logger.info(f"Instantiating environment for session {session.session_id}")
-        env = await run_in_env_thread(instantiate, session.env_factory)
-
-        # Store env reference in session for safety interrupt
-        session.env = env
+        env = await run_in_env_thread(open_environment)
 
         # Enable web UI logging on all API instances
         if hasattr(env, "_apis"):
@@ -219,8 +388,7 @@ async def _run_trial_async(
         # MuJoCo OpenGL context issues (osmesa contexts are thread-local).
         def _reset_and_render():
             obs, info = env.reset()
-            frame = env.render() if hasattr(env, "render") else None
-            return obs, info, frame
+            return obs, info, _render_frame(env)
 
         obs, _, initial_frame = await run_in_env_thread(_reset_and_render)
         obs["full_prompt"] = copy.deepcopy(obs["full_prompt"])
@@ -245,11 +413,18 @@ async def _run_trial_async(
             status="complete",
             message="Environment ready",
             description_content=actual_task_prompt,
+            visualization_mode=session.visualization_mode,
+            viser_port=session.viser_port,
         ))
+        low_level = getattr(env, "low_level_env", None)
+        stop_live_camera = _start_live_camera(session, low_level)
+        camera = await _publish_camera(session, initial_frame)
+        if camera is None:
+            await emit(CameraFrameEvent(session_id=session.session_id, source="simulation", status="unavailable"))
 
-        # Enable video capture if configured
+        # Keep environment operations on the worker that owns the render context.
         if session.config.get("record_video") and hasattr(env, "enable_video_capture"):
-            env.enable_video_capture(True, clear=True)
+            await run_in_env_thread(lambda: env.enable_video_capture(True, clear=True))
 
         # Initialize tracking variables
         raw_code = None
@@ -276,35 +451,26 @@ async def _run_trial_async(
             temperature=args.temperature,
             reasoning_effort=args.reasoning_effort,
             debug=args.debug,
+            request_options=args.visual_differencing_request_options,
         )
 
         use_visual_feedback = session.config.get("use_visual_feedback", False)
         use_img_differencing = session.config.get("use_img_differencing", False)
 
-        # Build initial visual feedback from the frame captured in the reset thread
+        # Camera preview is independent of whether a model receives the frame.
         initial_visual_feedback_base64 = None
-        if (
+        if camera is not None and (
             (use_visual_feedback and args.model in VLM_MODELS)
             or (use_img_differencing and visual_differencing_args.model in VLM_MODELS)
-        ) and initial_frame is not None:
-            from PIL import Image
-            initial_visual_feedback_img = Image.fromarray(initial_frame)
-            visual_feedback_imgs.append(initial_visual_feedback_img)
-            import io as _io, base64 as _b64
-            buf = _io.BytesIO()
-            initial_visual_feedback_img.save(buf, format="png")
-            initial_visual_feedback_base64 = f"data:image/png;base64,{_b64.b64encode(buf.getvalue()).decode('utf-8')}"
-            if initial_visual_feedback_img:
-                visual_feedback_imgs.append(initial_visual_feedback_img)
-            if initial_visual_feedback_base64:
-                visual_feedback_base64_history.append(initial_visual_feedback_base64)
-
-                # Emit initial visual feedback
-                await emit(VisualFeedbackEvent(
-                    session_id=session.session_id,
-                    image_base64=initial_visual_feedback_base64,
-                    description="Initial environment state",
-                ))
+        ):
+            initial_image, initial_visual_feedback_base64 = camera
+            visual_feedback_imgs.extend((initial_image, initial_image))
+            visual_feedback_base64_history.append(initial_visual_feedback_base64)
+            await emit(VisualFeedbackEvent(
+                session_id=session.session_id,
+                image_base64=initial_visual_feedback_base64,
+                description="Initial state",
+            ))
 
         # Add visual feedback to prompt if enabled
         if use_visual_feedback and initial_visual_feedback_base64:
@@ -390,65 +556,7 @@ async def _run_trial_async(
 
         logger.info("Querying model for initial code generation (streaming)")
 
-        # Use queue for true streaming from thread to async
-        chunk_queue: asyncio.Queue = asyncio.Queue()
-
-        # Capture event loop BEFORE starting thread (critical!)
-        main_loop = asyncio.get_running_loop()
-
-        def stream_to_queue():
-            """Run streaming query and put chunks in queue."""
-            try:
-                for chunk in _query_model_streaming(args, obs["full_prompt"]):
-                    # Use the captured loop reference, not get_event_loop()
-                    asyncio.run_coroutine_threadsafe(
-                        chunk_queue.put(chunk),
-                        main_loop
-                    )
-            except Exception as e:
-                asyncio.run_coroutine_threadsafe(
-                    chunk_queue.put({"type": "error", "error": str(e)}),
-                    main_loop
-                )
-
-        # Start streaming in background thread
-        stream_task = main_loop.run_in_executor(None, stream_to_queue)
-
-        raw_code = ""
-        reasoning = None
-
-        # Process chunks as they arrive
-        while True:
-            if is_cancelled():
-                raise asyncio.CancelledError("Cancelled during initial code generation")
-
-            try:
-                chunk = await asyncio.wait_for(chunk_queue.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                # Check if thread is still running
-                if stream_task.done():
-                    break
-                continue
-
-            if chunk["type"] == "content_delta":
-                await emit(ModelStreamingDeltaEvent(
-                    session_id=session.session_id,
-                    content_delta=chunk["content"],
-                ))
-            elif chunk["type"] == "reasoning_delta":
-                await emit(ModelStreamingDeltaEvent(
-                    session_id=session.session_id,
-                    reasoning_delta=chunk["content"],
-                ))
-            elif chunk["type"] == "done":
-                raw_code = chunk["content"]
-                reasoning = chunk.get("reasoning")
-                break
-            elif chunk["type"] == "error":
-                raise RuntimeError(f"Streaming error: {chunk['error']}")
-
-        # Wait for thread to complete
-        await stream_task
+        raw_code, reasoning = await _stream_model_response(session, args, obs["full_prompt"])
 
         if not raw_code:
             raise ValueError("Model returned empty response during streaming")
@@ -498,16 +606,15 @@ async def _run_trial_async(
 
             # Keep MuJoCo rendering on the same worker as the simulation step.
             def _step_and_render(code):
-                session.execution_thread_id = threading.get_ident()
-                try:
-                    result = env.step(code)
+                preview = getattr(low_level, "enable_camera_preview", None) if stop_live_camera is not None else None
+                with session.execution_worker():
+                    if preview is not None:
+                        preview(True)
                     try:
-                        frame = env.render() if hasattr(env, "render") else None
-                    except Exception:
-                        frame = None
-                    return result, frame
-                finally:
-                    session.execution_thread_id = None
+                        return env.step(code), _render_frame(env)
+                    finally:
+                        if preview is not None:
+                            preview(False)
 
             exec_timeout = getattr(session, "execution_timeout", 180)
             try:
@@ -515,21 +622,22 @@ async def _run_trial_async(
                     session, run_in_env_thread, code_block_idx, _step_and_render, code, exec_timeout,
                 )
             except asyncio.TimeoutError:
-                logger.warning(f"Code block {code_block_idx} timed out after {exec_timeout}s")
+                logger.warning("Code block %s timed out after %s seconds", code_block_idx, exec_timeout)
+                session.interrupt_execution()
+                session.termination_reason = "execution_timeout"
+                reason = f"Execution timed out after {exec_timeout} seconds."
+                info_step = {"sandbox_rc": 1, "stdout": "", "stderr": reason, "task_completed": None}
+                truncated = True
                 await emit(CodeExecutionResultEvent(
                     session_id=session.session_id,
                     block_index=code_block_idx,
                     success=False,
                     stdout="",
-                    stderr=f"Execution timed out after {exec_timeout} seconds. The code may be stuck in a loop or waiting for an unreachable target.",
-                    reward=0.0,
-                    task_completed=False,
+                    stderr=reason,
+                    reward=reward,
+                    task_completed=None,
                 ))
-                try:
-                    obs, _ = await run_in_env_thread(lambda: env.reset())
-                except Exception:
-                    pass
-                break  # Exit code block loop, go to multi-turn decision
+                break
 
             # Check for cancellation after executing (might have been stopped during execution)
             if is_cancelled():
@@ -545,6 +653,7 @@ async def _run_trial_async(
                 task_completed=info_step.get("task_completed"),
             ))
 
+            camera = await _publish_camera(session, post_step_frame)
             code_block_idx += 1
             obs = obs_next
 
@@ -577,27 +686,18 @@ async def _run_trial_async(
                 if info_step["stderr"]:
                     stderr_history.append(info_step["stderr"])
 
-                # Build visual feedback from the frame captured in the step thread
                 visual_feedback_base64 = None
-                if (
+                if camera is not None and (
                     (use_visual_feedback and args.model in VLM_MODELS)
                     or (use_img_differencing and visual_differencing_args.model in VLM_MODELS)
-                ) and post_step_frame is not None:
-                    from PIL import Image as _Image
-                    import io as _io, base64 as _b64
-                    visual_feedback_img = _Image.fromarray(post_step_frame)
-                    buf = _io.BytesIO()
-                    visual_feedback_img.save(buf, format="png")
-                    visual_feedback_base64 = f"data:image/png;base64,{_b64.b64encode(buf.getvalue()).decode('utf-8')}"
-                    if visual_feedback_img:
-                        visual_feedback_imgs.append(visual_feedback_img)
-                    if visual_feedback_base64:
-                        visual_feedback_base64_history.append(visual_feedback_base64)
-
-                        await emit(VisualFeedbackEvent(
-                            session_id=session.session_id,
-                            image_base64=visual_feedback_base64,
-                        ))
+                ):
+                    visual_feedback_img, visual_feedback_base64 = camera
+                    visual_feedback_imgs.append(visual_feedback_img)
+                    visual_feedback_base64_history.append(visual_feedback_base64)
+                    await emit(VisualFeedbackEvent(
+                        session_id=session.session_id,
+                        image_base64=visual_feedback_base64,
+                    ))
 
                 # Image differencing
                 visual_differencing_feedback = None
@@ -643,11 +743,7 @@ async def _run_trial_async(
                         except asyncio.QueueEmpty:
                             break
 
-                    session.state = SessionState.AWAITING_USER_INPUT
-                    await emit(StateUpdateEvent(
-                        session_id=session.session_id,
-                        state=SessionState.AWAITING_USER_INPUT,
-                    ))
+                    await session.set_state(SessionState.AWAITING_USER_INPUT)
                     await emit(UserPromptRequestEvent(
                         session_id=session.session_id,
                         current_state_summary=f"Executed {code_block_idx} of {len(code_blocks)} code blocks. Reward: {reward:.3f}",
@@ -667,11 +763,7 @@ async def _run_trial_async(
                     except asyncio.TimeoutError:
                         logger.info("User input timeout, continuing without injection")
 
-                    session.state = SessionState.RUNNING
-                    await emit(StateUpdateEvent(
-                        session_id=session.session_id,
-                        state=SessionState.RUNNING,
-                    ))
+                    await session.set_state(SessionState.RUNNING)
 
                 if is_cancelled():
                     raise asyncio.CancelledError("Cancelled during multi-turn")
@@ -689,66 +781,17 @@ async def _run_trial_async(
                     model_name=args.model,
                 ))
 
-                multi_turn_decision_prompt = _build_multi_turn_decision_prompt(
-                    obs, complete_multi_turn_prompt, visual_feedback_base64, visual_differencing_feedback
+                build_decision_prompt = (_build_multi_turn_decision_prompt_legacy
+                                         if args.use_legacy_multi_turn_decision_prompt
+                                         else _build_multi_turn_decision_prompt)
+                multi_turn_decision_prompt = build_decision_prompt(
+                    obs, complete_multi_turn_prompt, visual_feedback_base64, visual_differencing_feedback,
                 )
 
-                # Stream multi-turn decision
-                mt_chunk_queue: asyncio.Queue = asyncio.Queue()
-
-                # Capture event loop BEFORE starting thread (critical!)
-                mt_main_loop = asyncio.get_running_loop()
-
-                def stream_multiturn_to_queue():
-                    try:
-                        for chunk in _query_model_streaming(args, multi_turn_decision_prompt):
-                            asyncio.run_coroutine_threadsafe(
-                                mt_chunk_queue.put(chunk),
-                                mt_main_loop
-                            )
-                    except Exception as e:
-                        asyncio.run_coroutine_threadsafe(
-                            mt_chunk_queue.put({"type": "error", "error": str(e)}),
-                            mt_main_loop
-                        )
-
-                mt_stream_task = mt_main_loop.run_in_executor(None, stream_multiturn_to_queue)
-
-                mt_content = ""
-                mt_reasoning = None
-
-                while True:
-                    if is_cancelled():
-                        raise asyncio.CancelledError("Cancelled during multi-turn decision")
-
-                    try:
-                        chunk = await asyncio.wait_for(mt_chunk_queue.get(), timeout=1.0)
-                    except asyncio.TimeoutError:
-                        if mt_stream_task.done():
-                            break
-                        continue
-
-                    if chunk["type"] == "content_delta":
-                        await emit(ModelStreamingDeltaEvent(
-                            session_id=session.session_id,
-                            content_delta=chunk["content"],
-                        ))
-                    elif chunk["type"] == "reasoning_delta":
-                        await emit(ModelStreamingDeltaEvent(
-                            session_id=session.session_id,
-                            reasoning_delta=chunk["content"],
-                        ))
-                    elif chunk["type"] == "done":
-                        mt_content = chunk["content"]
-                        mt_reasoning = chunk.get("reasoning")
-                        break
-                    elif chunk["type"] == "error":
-                        raise RuntimeError(f"Streaming error: {chunk['error']}")
-
-                await mt_stream_task
+                mt_content, mt_reasoning = await _stream_model_response(session, args, multi_turn_decision_prompt)
 
                 if not mt_content:
-                    logger.warning("Model returned empty response for multi-turn decision, defaulting to finish")
+                    logger.warning("Model returned no multi-turn decision")
                     decision, new_code = "finish", None
                     reasoning = None
                 else:
@@ -788,23 +831,26 @@ async def _run_trial_async(
                     session.total_code_blocks = len(code_blocks)
 
                 elif decision == "finish":
-                    logger.info("Model chose to finish")
-
+                    model_finished = re.search(r"(?m)^[ \t]*FINISH\b", mt_content or "") is not None
+                    if model_finished:
+                        num_finishes += 1
+                    else:
+                        session.termination_reason = (
+                            "model_decision_unrecognized" if mt_content else "model_empty_response"
+                        )
+                    decision_type = DecisionType.FINISH if model_finished else DecisionType.NO_DECISION
                     await emit(ModelStreamingEndEvent(
                         session_id=session.session_id,
-                        content=mt_content,
+                        content=mt_content or "",
                         reasoning=reasoning,
                         code_blocks=[],
-                        decision=DecisionType.FINISH,
+                        decision=decision_type,
                     ))
-
                     all_responses.append({
                         "multi_turn_prompt": multi_turn_decision_prompt,
-                        "decision": "finish",
+                        "decision": decision_type.value,
                         "reasoning": reasoning if reasoning else new_code if new_code else "",
                     })
-
-                    num_finishes += 1
                     break
 
             logger.info(f"Code block {code_block_idx} done, {len(code_blocks)} total blocks")
@@ -858,7 +904,7 @@ async def _run_trial_async(
                 trial,
                 info_step["sandbox_rc"],
                 reward,
-                info_step.get("task_completed", False),
+                bool(info_step.get("task_completed")),
                 final_code,
                 raw_code,
                 all_responses,
@@ -878,11 +924,11 @@ async def _run_trial_async(
 
             # Save video if configured
             if session.config.get("record_video") and hasattr(env, "get_video_frames"):
-                frames = env.get_video_frames(clear=True)
+                frames = await run_in_env_thread(lambda: env.get_video_frames(clear=True))
                 if frames:
                     video_dir = os.path.join(
                         output_dir,
-                        f"trial_{trial:02d}_sandboxrc_{info_step['sandbox_rc']}_reward_{reward:.3f}_taskcompleted_{int(info_step.get('task_completed', False))}",
+                        f"trial_{trial:02d}_sandboxrc_{info_step['sandbox_rc']}_reward_{reward:.3f}_taskcompleted_{int(bool(info_step.get('task_completed')))}",
                     )
                     await asyncio.to_thread(
                         _write_video,
@@ -893,36 +939,18 @@ async def _run_trial_async(
         else:
             logger.info("No output_dir configured, skipping artifact save")
 
-        # Success if the environment reports task completion or termination with positive reward,
-        # OR if the model explicitly chose to finish in multi-turn mode.
-        task_completed = bool(info_step.get("task_completed", False)) or (terminated and reward > 0)
-        success = task_completed or num_finishes > 0
-
-        # Emit completion
-        session.state = SessionState.COMPLETE
-        await emit(TrialCompleteEvent(
-            session_id=session.session_id,
-            success=success,
-            total_reward=reward,
-            task_completed=task_completed,
-            num_regenerations=num_regenerations,
-            num_code_blocks=len(code_blocks),
-            summary="\n".join(log_lines),
-        ))
-        await emit(StateUpdateEvent(
-            session_id=session.session_id,
-            state=SessionState.COMPLETE,
-        ))
+        completed = info_step.get("task_completed")
+        task_completed = bool(completed) if completed is not None else None
+        session.termination_reason = session.termination_reason or (
+            "model_finish" if num_finishes else "environment_terminated" if terminated
+            else "environment_truncated" if truncated else "code_exhausted"
+        )
 
         trial_end_time = time.time()
-        logger.info(f"Trial completed in {trial_end_time - trial_start_time:.2f} seconds")
-
-        # Cleanup
-        gc.collect()
-
+        logger.info("Trial completed in %.2f seconds", trial_end_time - trial_start_time)
         return TrialSummary(
             trial=trial,
-            success=success,
+            success=task_completed is True,
             reward=reward,
             terminated=terminated,
             truncated=truncated,
@@ -935,39 +963,16 @@ async def _run_trial_async(
             num_code_blocks=len(code_blocks),
         )
 
-    except asyncio.CancelledError as e:
-        logger.info(f"Trial cancelled: {e}")
-        session.state = SessionState.IDLE
-        await emit(StateUpdateEvent(
-            session_id=session.session_id,
-            state=SessionState.IDLE,
-        ))
-        return None
-
-    except KeyboardInterrupt:
-        logger.info("Trial interrupted by user (stop button)")
-        session.state = SessionState.IDLE
-        await emit(StateUpdateEvent(
-            session_id=session.session_id,
-            state=SessionState.IDLE,
-        ))
-        return None
-
-    except Exception as e:
-        import traceback
-        tb_str = traceback.format_exc()
-        logger.exception(f"Trial error: {e}")
-        session.state = SessionState.ERROR
-        error_msg = str(e) if str(e) else f"{type(e).__name__}: {tb_str.splitlines()[-2].strip()}"
-        await emit(ErrorEvent(
-            session_id=session.session_id,
-            message=error_msg,
-            recoverable=True,
-        ))
-        await emit(StateUpdateEvent(
-            session_id=session.session_id,
-            state=SessionState.ERROR,
-        ))
-        # Don't re-raise - error has been communicated via WebSocket
-        # This allows clean recovery without task exception handling issues
-        return None
+    finally:
+        try:
+            if stop_live_camera is not None:
+                await stop_live_camera()
+        finally:
+            cleanup = loop.run_in_executor(env_executor, _close_environment, session)
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await asyncio.shield(cleanup)
+                raise
+            finally:
+                env_executor.shutdown(wait=False)

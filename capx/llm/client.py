@@ -95,6 +95,7 @@ class ModelRequestOptions:
     log_usage: bool = False
     detect_truncation: bool = False
     post: Callable[..., requests.Response] | None = None
+    use_environment_api_key: bool = True
 
     def __post_init__(self) -> None:
         if self.timeout_seconds < 1:
@@ -281,7 +282,7 @@ def query_model(
     headers = {"Content-Type": "application/json"}
     if args.api_key:
         headers["Authorization"] = f"Bearer {args.api_key}"
-    elif os.getenv("OPENAI_API_KEY") is not None and args.model in GPT_MODELS:
+    elif options.use_environment_api_key and os.getenv("OPENAI_API_KEY") and args.model in GPT_MODELS:
         headers["Authorization"] = f"Bearer {os.getenv('OPENAI_API_KEY')}"
     start_time = time.time()
 
@@ -393,7 +394,7 @@ def query_model_streaming(
     headers = {"Content-Type": "application/json"}
     if args.api_key:
         headers["Authorization"] = f"Bearer {args.api_key}"
-    elif os.getenv("OPENAI_API_KEY") is not None and args.model in GPT_MODELS:
+    elif options.use_environment_api_key and os.getenv("OPENAI_API_KEY") and args.model in GPT_MODELS:
         headers["Authorization"] = f"Bearer {os.getenv('OPENAI_API_KEY')}"
 
     full_content = ""

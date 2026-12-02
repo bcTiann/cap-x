@@ -1,6 +1,6 @@
 from collections.abc import Callable
-from functools import lru_cache
-from typing import Any, SupportsFloat, TypeVar, abstractmethod
+from functools import lru_cache, partial
+from typing import Any, ClassVar, SupportsFloat, TypeVar, abstractmethod
 
 from gymnasium import Env
 
@@ -15,6 +15,8 @@ class BaseEnv(Env):
     It is a subclass of the Gymnasium Env class.
     """
 
+    supports_viser: ClassVar[bool] = False
+    reuse_interactive_instance: ClassVar[bool] = False
     privileged: bool = False
     max_steps: int = 999999
 
@@ -77,18 +79,43 @@ class BaseEnv(Env):
 
 # Use user's BaseEnv for low-level envs
 
-_ENV_FACTORIES: dict[str, Callable[[], BaseEnv]] = {}
+_ENV_FACTORIES: dict[str, Callable[..., BaseEnv]] = {}
 
 
-def register_env(name: str, factory: Callable[[], BaseEnv]) -> None:
+def register_env(name: str, factory: Callable[..., BaseEnv]) -> None:
     _ENV_FACTORIES[name] = factory
+
+
+def _factory_type(factory: Callable[..., BaseEnv]) -> Callable[..., BaseEnv]:
+    while isinstance(factory, partial):
+        factory = factory.func
+    return factory
+
+
+def supports_viser(factory: Callable[..., BaseEnv]) -> bool:
+    """Check a simulator's declared 3D capability before starting it."""
+    return getattr(_factory_type(factory), "supports_viser", False) is True
+
+
+def _registered_env(name: str) -> Callable[..., BaseEnv]:
+    try:
+        return _ENV_FACTORIES[name]
+    except KeyError:
+        raise KeyError(f"Environment '{name}' not registered") from None
 
 
 @lru_cache(maxsize=256)
 def get_env(name: str, privileged: bool = False, enable_render: bool = False, viser_debug: bool = False) -> BaseEnv:
-    if name not in _ENV_FACTORIES:
-        raise KeyError(f"Environment '{name}' not registered")
-    return _ENV_FACTORIES[name](privileged=privileged, enable_render=enable_render, viser_debug=viser_debug)
+    return _registered_env(name)(privileged=privileged, enable_render=enable_render, viser_debug=viser_debug)
+
+
+def create_interactive_env(name: str, privileged: bool = False) -> BaseEnv:
+    """Create a session simulator or borrow a persistent hardware adapter."""
+    factory = _registered_env(name)
+    viser = supports_viser(factory)
+    if getattr(_factory_type(factory), "reuse_interactive_instance", False):
+        return get_env(name, privileged=privileged, enable_render=True, viser_debug=viser)
+    return factory(privileged=privileged, enable_render=True, viser_debug=viser)
 
 
 def list_envs() -> list[str]:
@@ -99,5 +126,7 @@ __all__ = [
     "BaseEnv",
     "register_env",
     "get_env",
+    "create_interactive_env",
+    "supports_viser",
     "list_envs",
 ]

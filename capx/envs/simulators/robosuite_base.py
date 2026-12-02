@@ -38,6 +38,8 @@ class RobosuiteBaseEnv(BaseEnv):
     _SUBSAMPLE_RATE: int = 5
     _ACTION_SLICE: int = -1  # action[:-1] for most envs, action[:-2] for spill_wipe
 
+    supports_viser = True
+
     def __init__(
         self,
         controller_cfg: str = "capx/integrations/robosuite/controllers/config/robots/panda_joint_ctrl.json",

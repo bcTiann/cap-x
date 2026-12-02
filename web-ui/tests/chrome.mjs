@@ -44,7 +44,7 @@ export async function withChrome({chromePath, output}, scenario) {
       const response = JSON.parse(message.data);
       waiting.get(response.id)?.(response);
     });
-    function cdp(method, params = {}) {
+    function cdp(method, params = {}, sessionId) {
       const id = ++requestId;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -57,12 +57,14 @@ export async function withChrome({chromePath, output}, scenario) {
           if (response.error) reject(new Error(method + ': ' + response.error.message));
           else resolve(response.result);
         });
-        socket.send(JSON.stringify({id, method, params}));
+        socket.send(JSON.stringify({id, method, params, sessionId}));
       });
     }
-    async function evaluate(expression) {
-      const reply = await cdp('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true});
-      if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.text);
+    async function evaluate(expression, sessionId) {
+      const reply = await cdp('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true}, sessionId);
+      if (reply.exceptionDetails) {
+        throw new Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text);
+      }
       return reply.result.value;
     }
     async function screenshot(name) {

@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
-import type { SessionState } from '../types/messages';
+import type { SessionState, VisualizationCapabilities } from '../types/messages';
+import { ImageViewer } from './ImageViewer';
 
 /**
  * Default Viser URL — goes through the FastAPI reverse proxy so only one
@@ -8,10 +9,39 @@ import type { SessionState } from '../types/messages';
 const DEFAULT_VISER_URL = '/viser-proxy/';
 
 interface VisualizationPanelProps {
-  trialState?: SessionState;
+  trialState: SessionState;
+  connected: boolean;
+  capabilities?: VisualizationCapabilities;
+  camera: {image: string; timestamp: string; source?: string} | null;
+  cameraUnavailable: boolean;
 }
 
-export function VisualizationPanel({ trialState }: VisualizationPanelProps) {
+export function VisualizationPanel({trialState, connected, capabilities, camera, cameraUnavailable}: VisualizationPanelProps) {
+  const live = trialState === 'running' || trialState === 'awaiting_user_input' || trialState === 'loading_config';
+  if (live && capabilities?.viser) return <ViserPanel/>;
+  const unavailable = cameraUnavailable || (!live && capabilities?.camera === false);
+  const status = unavailable ? (camera ? 'Unavailable · Last frame' : 'Unavailable')
+    : live && !connected && camera ? 'Reconnecting · Last frame'
+    : live && !connected ? 'Connecting'
+    : live && camera ? 'Live'
+    : camera ? 'Last frame'
+    : live ? 'Waiting for first frame' : 'Ready';
+  return <section aria-label="2D camera" className="flex min-h-0 flex-1 flex-col">
+    <header className="flex flex-shrink-0 items-center gap-3 border-b border-surface-border px-5 py-3.5">
+      <h2 className="font-display text-sm font-bold">2D camera</h2>
+      <span role="status" aria-label="Camera status" className="text-xs text-text-secondary">{status}</span>
+    </header>
+    <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-surface-sunken p-3">
+      {camera
+        ? <ImageViewer src={camera.image} alt="Simulation camera" className="max-h-full max-w-full cursor-pointer object-contain"/>
+        : <p className="text-sm text-text-secondary">{unavailable
+          ? 'This environment has no camera feed.'
+          : live ? 'Waiting for a camera frame.' : 'Start a trial to see the camera feed.'}</p>}
+    </div>
+  </section>;
+}
+
+function ViserPanel() {
   const [viserUrl, setViserUrl] = useState(DEFAULT_VISER_URL);
   const [isEditing, setIsEditing] = useState(false);
   const [tempUrl, setTempUrl] = useState(viserUrl);
@@ -28,21 +58,6 @@ export function VisualizationPanel({ trialState }: VisualizationPanelProps) {
     hasEverConnectedRef.current = false;
     setRetryCount(0);
   };
-
-  // When a new trial starts, reset connection tracking so the iframe reloads
-  // to connect to the new Viser instance
-  const prevTrialState = useRef(trialState);
-  useEffect(() => {
-    if (trialState === 'running' && prevTrialState.current !== 'running') {
-      wasConnectedRef.current = false;
-      hasEverConnectedRef.current = false;
-      setConnectionStatus('connecting');
-      setHasEverConnected(false);
-      // Small delay then reload — gives the new Viser server time to start
-      setTimeout(() => setRetryCount(c => c + 1), 1500);
-    }
-    prevTrialState.current = trialState;
-  }, [trialState]);
 
   // Poll the viser proxy.
   const wasConnectedRef = useRef(false);
@@ -121,7 +136,7 @@ export function VisualizationPanel({ trialState }: VisualizationPanelProps) {
     : 'Connecting...';
 
   return (
-    <div className="flex-1 flex flex-col">
+    <section aria-label="3D visualization" className="flex-1 flex flex-col">
       {/* Header */}
       <div className="flex-shrink-0 px-5 py-3.5 bg-surface-raised border-b border-surface-border flex items-center justify-between">
         <div className="flex items-center gap-2">
@@ -228,6 +243,6 @@ export function VisualizationPanel({ trialState }: VisualizationPanelProps) {
           onError={handleIframeError}
         />
       </div>
-    </div>
+    </section>
   );
 }

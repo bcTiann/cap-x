@@ -12,6 +12,7 @@ import math
 import os
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
@@ -40,8 +41,10 @@ class MotorTransport(Protocol):
 class LimxMotorTransport:
     """Protocol-matched generic limxsdk channels on the local simulation bus."""
 
+    _local_robot = None
+    _robot_lock = threading.Lock()
+
     def __init__(self) -> None:
-        self._robot = None
         self._publisher = None
         self._subscription = None
         self._state = None
@@ -63,14 +66,20 @@ class LimxMotorTransport:
         except ImportError as exc:
             raise RuntimeError("TRON2 motor mode requires limxsdk 4.1.2 with generic topic support") from exc
 
-        self._robot = Robot(RobotType.Tron2)
-        if not self._robot.init("127.0.0.1"):
-            raise RuntimeError("limxsdk could not initialize the local TRON2 simulator bus")
+        # The native SDK initializes the bus once per process. Each world owns
+        # its own topic handles and callbacks, including when started by 8200.
+        with LimxMotorTransport._robot_lock:
+            robot = LimxMotorTransport._local_robot
+            if robot is None:
+                robot = Robot(RobotType.Tron2)
+                if not robot.init("127.0.0.1"):
+                    raise RuntimeError("limxsdk could not initialize the local TRON2 simulator bus")
+                LimxMotorTransport._local_robot = robot
 
-        self._subscription = self._robot.subscribe(JointCmd, "/motor/cmd", on_command)
+        self._subscription = robot.subscribe(JointCmd, "/motor/cmd", on_command)
         if not self._subscription.valid:
             raise RuntimeError("limxsdk could not subscribe to /motor/cmd")
-        self._publisher = self._robot.publish(JointState, "/motor/state")
+        self._publisher = robot.publish(JointState, "/motor/state")
         if not self._publisher.valid:
             raise RuntimeError("limxsdk could not advertise /motor/state")
         self._state = JointState()
@@ -95,13 +104,11 @@ class LimxMotorTransport:
     def close(self) -> None:
         handles = (self._subscription, self._publisher)
         self._subscription = self._publisher = self._state = None
-        try:
-            for handle in handles:
+        with ExitStack() as cleanup:
+            for handle in reversed(handles):
                 close = getattr(handle, "close", None)
-                if close is not None:
-                    close()
-        finally:
-            self._robot = None
+                if callable(close):
+                    cleanup.callback(close)
 
 
 @dataclass(frozen=True)

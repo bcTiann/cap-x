@@ -19,108 +19,21 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+import sys
 from pathlib import Path
 from typing import Any
 
 import tyro
 
-from capx.utils.launch_utils import _load_config
+from capx.utils.trial_config import (
+    LaunchArgs,
+    ResolvedTrialConfig,
+    explicit_cli_values,
+    programmatic_overrides,
+    resolve_trial_config,
+)
 
 os.environ.setdefault("MUJOCO_GL", "egl")
-
-
-# ---------------------------------------------------------------------------
-# CLI argument dataclass
-# ---------------------------------------------------------------------------
-
-@dataclass
-class LaunchArgs:
-    """Command-line arguments for CaP-X evaluation.
-
-    Defines configuration options for model querying, execution, and output.
-    """
-
-    # YAML config path (required)
-    config_path: str
-    """Path to the YAML configuration file defining the environment and task."""
-
-    # Model server configuration
-    server_url: str = "http://127.0.0.1:8110/chat/completions"
-    """URL of the vLLM server's chat completions endpoint."""
-
-    model: str = "google/gemini-3.1-pro-preview"
-    """Name of the model to query on from the server_url."""
-
-    temperature: float = 1.0
-    """Sampling temperature for code generation (higher = more random)."""
-
-    max_tokens: int = 2048 * 10
-    """Maximum number of tokens to generate in the model response."""
-
-    reasoning_effort: str = "medium"
-    """Effort level for reasoning models (if applicable). Options: minimal, low, medium, high."""
-
-    api_key: str | None = None
-    """Optional API key for authentication with the model server."""
-
-    # Execution configuration (can override YAML values)
-    use_visual_feedback: bool | None = None
-    """Whether to provide visual feedback (images) to the model during generation."""
-
-    use_img_differencing: bool | None = None
-    """Whether to provide image differencing to the model during generation."""
-
-    use_video_differencing: bool | None = None
-    """Use video-based VDM: pass a video of each turn's execution to the differencing model."""
-
-    use_wrist_camera: bool | None = None
-    """Also record and pass wrist camera video to the VDM alongside the main camera."""
-
-    use_legacy_multi_turn_decision_prompt: bool | None = None
-    """Whether to use the legacy multi-turn decision prompt."""
-
-    visual_differencing_model: str | None = "google/gemini-3.1-pro-preview"
-    """Model to use for visual differencing."""
-
-    visual_differencing_model_server_url: str | None = (
-        "http://127.0.0.1:8110/chat/completions"
-    )
-    """Server URL of the image differencing model."""
-
-    visual_differencing_model_api_key: str | None = None
-    """API key for authentication with the image differencing model."""
-
-    total_trials: int | None = None
-    """Total number of trials to run. Overrides the value in the YAML config."""
-
-    num_workers: int | None = None
-    """Number of parallel worker processes to use. Overrides the value in the YAML config."""
-
-    record_video: bool | None = None
-    """Whether to record and save videos of the environment execution."""
-
-    output_dir: str | None = None
-    """Directory to save trial outputs (code, logs, videos)."""
-
-    debug: bool | None = False
-    """Enable debug logging (prints full model responses)."""
-
-    use_oracle_code: bool | None = None
-    """If True, uses pre-defined oracle code instead of querying the model."""
-
-    use_parallel_ensemble: bool | None = None
-    """Whether to use parallel ensemble for the coding agent."""
-
-    use_multimodel: bool | None = None
-    """Whether to use multimodel for parallel ensembling."""
-
-    # Web UI configuration
-    web_ui: bool | None = None
-    """Launch the interactive web UI instead of running trials in headless CLI mode."""
-
-    web_ui_port: int | None = None
-    """Port for the web UI server (default 8200)."""
 
 
 # ---------------------------------------------------------------------------
@@ -183,15 +96,14 @@ def _ensure_frontend_built() -> None:
     print("[web-ui] Frontend build complete")
 
 
-def _run_web_ui(args: LaunchArgs, config: dict[str, Any]) -> None:
+def _run_web_ui(trial: ResolvedTrialConfig, cli_overrides: dict[str, Any]) -> None:
     """Start the interactive web UI server."""
     import uvicorn
     from capx.web.server import create_app
 
     _ensure_frontend_built()
-    port = int(config.get("web_ui_port", 8200))
-    app = create_app()
-    app.state.default_config_path = args.config_path
+    port = trial.config["web_ui_port"]
+    app = create_app(default_config_path=trial.args.config_path, cli_overrides=cli_overrides)
     print(f"\n  CaP-X Interactive Web UI: http://localhost:{port}\n")
     uvicorn.run(app, host="0.0.0.0", port=port)
 
@@ -200,27 +112,30 @@ def _run_web_ui(args: LaunchArgs, config: dict[str, Any]) -> None:
 # Entry point
 # ---------------------------------------------------------------------------
 
-def main(args: LaunchArgs) -> None:
+def main(args: LaunchArgs, *, cli_overrides: dict[str, Any] | None = None) -> None:
     """Load config and dispatch to web UI or headless trial execution."""
+    start_time = time.time()
+    if cli_overrides is None:
+        cli_overrides = programmatic_overrides(args)
+    trial = resolve_trial_config(args.config_path, cli_overrides=cli_overrides)
+
+    if trial.config["web_ui"]:
+        _run_web_ui(trial, cli_overrides)
+        return
+
     from capx.harness.runner import _run_headless_trials, _start_api_servers, _stop_api_servers
 
-    start_time = time.time()
-    env_factory, config, api_servers = _load_config(args)
-    server_procs = _start_api_servers(api_servers)
-
+    server_procs = _start_api_servers(trial.api_servers)
     try:
-        if config.get("web_ui", False):
-            _run_web_ui(args, config)
-        else:
-            _run_headless_trials(args, env_factory, config, start_time)
+        _run_headless_trials(trial.args, trial.env_factory, trial.config, start_time)
     finally:
         try:
             _stop_api_servers(server_procs)
         except KeyboardInterrupt:
-            # Force exit if user interrupts during cleanup
-            import sys
             sys.exit(1)
 
 
 if __name__ == "__main__":
-    main(tyro.cli(LaunchArgs))
+    argv = sys.argv[1:]
+    args = tyro.cli(LaunchArgs, args=argv)
+    main(args, cli_overrides=explicit_cli_values(args, argv))

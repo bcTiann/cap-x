@@ -4,6 +4,7 @@ import asyncio
 from contextlib import ExitStack
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import unittest
 from unittest.mock import patch
@@ -13,7 +14,7 @@ from fastapi.testclient import TestClient
 from capx.integrations.tron2 import control_rgbd
 from capx.utils.execution_logger import execution_session
 from capx.web import async_trial_runner, server
-from capx.web.session_manager import Session, SessionManager
+from capx.web.session_manager import Session
 
 
 class GripperFixture:
@@ -60,8 +61,8 @@ class OfficialToolWebSocketTest(unittest.TestCase):
 
     def test_real_tool_update_and_error_on_official_websocket(self):
         with ExitStack() as stack:
-            stack.enter_context(patch.object(server, "get_session_manager", return_value=SessionManager()))
-            stack.enter_context(patch.object(server, "_load_config", side_effect=lambda args: ({"cfg": {}}, {}, None)))
+            config = Path(stack.enter_context(TemporaryDirectory())) / "fixture.yaml"
+            config.write_text("env: {cfg: {}}\nrecord_video: false\nuse_visual_feedback: false\nuse_img_differencing: false\n")
             stack.enter_context(patch.object(async_trial_runner, "instantiate",
                                              side_effect=[GripperFixture(), GripperFixture(fail=True)]))
             stack.enter_context(patch.object(async_trial_runner, "_query_model_streaming", side_effect=lambda *_: iter([
@@ -71,7 +72,10 @@ class OfficialToolWebSocketTest(unittest.TestCase):
             session_ids = []
             step_ids = []
             for terminal_status in ("succeeded", "error"):
-                response = client.post("/api/start-trial", json={"config_path": str(Path(__file__).resolve())})
+                payload = {"config_path": str(config)}
+                if session_ids:
+                    payload["expected_session_id"] = session_ids[-1]
+                response = client.post("/api/start-trial", json=payload)
                 self.assertEqual(response.status_code, 200, response.text)
                 session_id = response.json()["session_id"]
                 session_ids.append(session_id)
