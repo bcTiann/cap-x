@@ -7,9 +7,10 @@ import { ThinkingSection } from './components/ThinkingSection';
 import './index.css';
 
 type Attempt = {
-  attemptId: string; batchId: string; trialId: string; seed: number; profile: string;
-  robot: string; task: string; model: string; state: string; startedAt: string; endedAt?: string;
-  elapsedMs?: number;
+  attemptId: string; batchId: string; trialId: string; seed?: number | null; profile: string;
+  robot: string; task: string; model: string; state: string; active?: boolean;
+  startedAt?: string | null; endedAt?: string | null; elapsedMs?: number | null;
+  statusDetail?: string; legacyAliases?: string[]; batchLabel?: string; source?: string;
   failure?: {exitCode?: number; errorType?: string; source?: string};
 };
 
@@ -39,13 +40,21 @@ type EventPayloads = {
 };
 type WebEvent = {[K in keyof EventPayloads]: {
   version: 1; attemptId: string; batchId: string; trialId: string;
-  seq: number; timestamp: string; elapsedMs: number; kind: K; data: EventPayloads[K];
+  seq: number; timestamp: string | null; elapsedMs: number | null; kind: K; data: EventPayloads[K];
 }}[keyof EventPayloads];
 type EventPage = {events: WebEvent[]; next: number};
 const eventsURL = (id: string) => '/api/attempts/' + encodeURIComponent(id) + '/events';
 const mediaURL = (id: string, asset: string) =>
   '/media/' + encodeURIComponent(id) + '/' + asset.split('/').map(encodeURIComponent).join('/');
 const time = (ms: number) => (ms / 1000).toFixed(1) + ' s';
+const stateLabel = (state: string) => state.replace(/_/g, ' ');
+const terminalStates = new Set(['complete', 'error', 'interrupted', 'not_started', 'cancelled', 'replaced']);
+function attemptTime(attempt: Attempt, now: number) {
+  if (typeof attempt.elapsedMs === 'number' && Number.isFinite(attempt.elapsedMs)) return time(attempt.elapsedMs);
+  const start = attempt.startedAt ? Date.parse(attempt.startedAt) : NaN;
+  if (attempt.active && attempt.state === 'running' && Number.isFinite(start)) return time(Math.max(0, now - start));
+  return 'Unknown elapsed time';
+}
 const panel = 'rounded-lg border border-surface-border bg-surface-raised p-3';
 const rawText = 'whitespace-pre-wrap break-words text-sm font-mono';
 async function get<T>(url: string, signal: AbortSignal): Promise<T> {
@@ -95,18 +104,20 @@ function Monitor() {
   const [listError, setListError] = useState('');
   const [find, setFind] = useState('');
   const [scope, setScope] = useState<'all' | 'current' | 'history'>('all');
-  const [selected, select] = useState(new URLSearchParams(location.search).get('attempt') ?? '');
+  const [link] = useState(() => new URLSearchParams(location.search));
+  const [selected, select] = useState(link.get('attempt') ?? '');
   const [split, setSplit] = useState(58);
   const main = useRef<HTMLElement>(null);
   const [now, setNow] = useState(Date.now);
-  const visible = attempts.filter(a => (scope === 'all' || (scope === 'current') !== Boolean(a.endedAt))
-    && [a.attemptId, a.task, a.model, a.profile, a.state].join(' ').toLowerCase().includes(find.toLowerCase()));
+  const visible = attempts.filter(a => (scope === 'all' || (scope === 'current') === (a.active === true))
+    && [a.attemptId, a.batchLabel, a.task, a.model, a.profile, stateLabel(a.state)].join(' ').toLowerCase().includes(find.toLowerCase()));
   const current = visible.find(a => a.attemptId === selected);
   const batches = group(visible);
   function choose(id: string) {
     select(id);
     const url = new URL(location.href);
     url.searchParams.set('attempt', id);
+    url.searchParams.delete('run');
     history.replaceState(null, '', url);
   }
   useEffect(() => {
@@ -127,15 +138,20 @@ function Monitor() {
     return () => {abort.abort(); clearInterval(tick); clearTimeout(timer);};
   }, []);
   useEffect(() => {
-    if (!visible.some(a => a.attemptId === selected) && visible[0] && (!selected || attempts.length)) choose(visible[0].attemptId);
-  }, [visible, selected, attempts.length]);
+    if (visible.some(a => a.attemptId === selected)) return;
+    const legacy = selected || link.get('run');
+    const aliases = legacy ? visible.filter(a => a.legacyAliases?.includes(legacy)) : [];
+    const matching = aliases.find(a => a.source === 'current') ?? aliases[0];
+    if (matching) choose(matching.attemptId);
+    else if (visible[0] && (!selected || attempts.length)) choose(visible[0].attemptId);
+  }, [visible, selected, attempts.length, link]);
   return <div className="flex h-full flex-col text-text-primary">
     <header className="flex flex-wrap items-center gap-4 border-b border-surface-border px-5 py-3">
       <img src="/capx_logo.svg" alt="" className="h-7 w-7"/>
       <h1 className="text-lg font-bold">CaP-X Experiment Monitor</h1>
       <span className="rounded bg-accent/10 px-2 text-sm text-accent">Preview</span>
       {current && <span aria-label="Attempt elapsed" className="ml-auto font-mono">
-        {current.state} · {time(current.elapsedMs ?? Math.max(0, now - Date.parse(current.startedAt)))}
+        {stateLabel(current.state)} · {attemptTime(current, now)}
       </span>}
     </header>
     <div className="flex flex-wrap gap-2 border-b border-surface-border px-5 py-3">
@@ -148,9 +164,9 @@ function Monitor() {
       <select aria-label="Experiment attempt" className="min-w-0 max-w-full rounded bg-surface-raised px-2"
         value={visible.some(a => a.attemptId === selected) ? selected : ''} onChange={e => choose(e.target.value)}>
         <option value="" disabled>Select an attempt</option>
-        {[...batches].map(([batch, rows]) => <optgroup key={batch} label={batch}>
+        {[...batches].map(([batch, rows]) => <optgroup key={batch} label={rows[0].batchLabel ?? batch}>
           {rows.map(a => <option key={a.attemptId} value={a.attemptId}>
-            {a.task} · {a.profile} · seed {a.seed} · {a.attemptId.split(':').at(-1)}
+            {a.task} · {a.profile}{a.seed == null ? '' : ' · seed ' + a.seed} · {a.attemptId.split(':').at(-1)}
           </option>)}
         </optgroup>)}
       </select>
@@ -159,7 +175,7 @@ function Monitor() {
     <main ref={main} className="flex min-h-0 flex-1">
       {current ? <>
         <AttemptView key={current.attemptId} attempt={current} split={split} onSplit={setSplit} width={main}/>
-      </> : <p className="p-5 text-text-secondary">{attempts.length ? 'Select an attempt.' : 'No new-format attempts recorded.'}</p>}
+      </> : <p className="p-5 text-text-secondary">{attempts.length ? 'Select an attempt.' : 'No attempts recorded.'}</p>}
     </main>
   </div>;
 }
@@ -175,7 +191,8 @@ function AttemptView({attempt, split, onSplit, width}: {
   const [eventsLoaded, setEventsLoaded] = useState(false);
   const id = attempt.attemptId;
   const dragging = useRef(false);
-  const terminal = Boolean(attempt.endedAt);
+  const terminal = terminalStates.has(attempt.state);
+  const liveEvents = !terminal && attempt.active === true;
   const failed = attempt.state === 'error';
   useEffect(() => {
     if (!failed) return;
@@ -201,7 +218,7 @@ function AttemptView({attempt, split, onSplit, width}: {
           return [...previous, ...feed.filter(e => e.seq > last)];
         });
         setError('');
-        again = page.events.length === 100 || !terminal;
+        again = page.events.length === 100 || liveEvents;
         if (page.events.length < 100) setEventsLoaded(true);
         if (page.events.length === 100) delay = 0;
       } catch {
@@ -213,7 +230,7 @@ function AttemptView({attempt, split, onSplit, width}: {
     }
     poll();
     return () => {abort.abort(); clearTimeout(timer);};
-  }, [id, terminal]);
+  }, [id, liveEvents, terminal]);
   const {visible, streams, tools, outputs, frame, video} = useMemo(() => {
     const visible: WebEvent[] = [], streams = new Map<string, {content: string; reasoning: string; complete: boolean}>();
     const tools = new Map<string, Map<number, EventPayloads['tool.step']>>();
@@ -246,11 +263,15 @@ function AttemptView({attempt, split, onSplit, width}: {
       <p className="mb-2 text-text-secondary">{attempt.task} · {attempt.robot} · {attempt.model}</p>
       <label className="mb-3 block"><input type="checkbox" checked={showLogs} onChange={e => setShowLogs(e.target.checked)}/> Raw simulator logs</label>
       {error && <p role="alert">{error}</p>}
-      {failed && <div role="status" className={panel + ' mb-3'}>
-        <p className="font-semibold">Attempt failed</p>
+      {(failed || attempt.statusDetail || attempt.endedAt) && <div role="status" className={panel + ' mb-3'}>
+        {failed && <p className="font-semibold">Attempt failed</p>}
+        {attempt.statusDetail && <p>{attempt.statusDetail}</p>}
+        {attempt.endedAt && Number.isFinite(Date.parse(attempt.endedAt)) && <p>
+          Ended <time dateTime={attempt.endedAt}>{new Date(attempt.endedAt).toLocaleString()}</time>
+        </p>}
         {failure?.exitCode !== undefined && <p>Process exit code: {failure.exitCode}</p>}
         {failure?.errorType && <p className={rawText}>{failure.errorType} ({failure.source})</p>}
-        {failure && failure.exitCode === undefined && !failure.errorType && <p>No diagnostic was recorded.</p>}
+        {failure && failure.exitCode === undefined && !failure.errorType && !attempt.statusDetail && <p>No diagnostic was recorded.</p>}
       </div>}
       <div className="space-y-3">{visible.map(e => {
         if (e.kind === 'log.message' && !showLogs) return null;
@@ -260,11 +281,11 @@ function AttemptView({attempt, split, onSplit, width}: {
         const reply = e.kind === 'model.response' ? replyText(e.data.body) : null;
         return <article key={e.seq} className={panel}>
           <div className="mb-2 flex justify-between gap-2 text-xs text-text-tertiary">
-            <strong>{e.kind}</strong><span>{time(e.elapsedMs)}</span>
+            <strong>{e.kind}</strong>{typeof e.elapsedMs === 'number' && <span>{time(e.elapsedMs)}</span>}
           </div>
-          {e.kind === 'attempt.state' && <p>{e.data.state}</p>}
+          {e.kind === 'attempt.state' && <p>{stateLabel(e.data.state)}</p>}
           {e.kind === 'model.request' && <>
-            <p>{e.data.model} · {e.data.role}</p><Raw label="Raw request" body={e.data.body}/>
+            <p>{e.data.model}{e.data.role && ' · ' + e.data.role}</p><Raw label="Raw request" body={e.data.body}/>
             <div className="flex flex-wrap gap-2">{requestImages(e.data.body).map((image, i) =>
               <ImageViewer key={i} src={image} className="max-h-24 w-auto cursor-pointer" alt={'Request image ' + (i + 1)}/>
             )}</div>
@@ -274,7 +295,7 @@ function AttemptView({attempt, split, onSplit, width}: {
             </>}
           </>}
           {e.kind === 'model.response' && <>
-            <p>{e.data.model} · {e.data.status}</p><Raw label="Raw response" body={e.data.body}/>
+            <p>{e.data.model}{e.data.status != null && ' · ' + e.data.status}</p><Raw label="Raw response" body={e.data.body}/>
             {(reply?.reasoning || streams.get(e.data.request_id)?.reasoning) &&
               <ThinkingSection content={reply?.reasoning || streams.get(e.data.request_id)!.reasoning}/>}
             {(reply?.text || streams.get(e.data.request_id)?.content) &&
@@ -283,7 +304,7 @@ function AttemptView({attempt, split, onSplit, width}: {
           {e.kind === 'execution.started' && <>
             <CodeBlock code={e.data.code} collapsible/>
             {output && <Raw label="Execution output" body={output}/>}
-            <ExecutionDetailDropdown raw blockIndex={Number(block) - 1} isExecuting={!output && !terminal}
+            <ExecutionDetailDropdown raw blockIndex={Number(block) - 1} isExecuting={!output && attempt.active && attempt.state === 'running'}
               steps={[...(tools.get(block)?.values() ?? [])].map(s => ({
                 toolName: s.tool_name, stepIndex: s.step_index, text: s.text, images: s.images,
               }))}/>
@@ -313,7 +334,7 @@ function AttemptView({attempt, split, onSplit, width}: {
       {video && frame && <button className="mb-3 text-accent" onClick={() => setShowVideo(v => !v)}>{displayVideo ? 'Latest frame' : 'Play recording'}</button>}
       {displayVideo ? <video className="w-full" controls src={mediaURL(id, video!)}/>
         : frame ? <ImageViewer src={mediaURL(id, frame.data.asset) + '?rev=' + frame.seq} alt="Simulation camera"/>
-        : terminal ? <p>{eventsLoaded ? 'No camera frames or recording were produced.' : 'Loading archived media…'}</p>
+        : !liveEvents ? <p>{eventsLoaded ? 'No camera frames or recording are available.' : 'Loading saved media…'}</p>
         : <p>Waiting for a camera frame.</p>}
     </aside>
   </>;

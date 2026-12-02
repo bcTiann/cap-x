@@ -2,17 +2,21 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
 import sys
+import time
 
 
 PREFIX = "CAPX_EVENT\t"
+STATE_PREFIX = "CAPX_ATTEMPT_STATE\t"
 CODEX_VDM_MODEL = "openai/codex-cli-vdm"
 ACTION_LOG_MARKERS = ("[TRON2", "Code block", "budget_exhausted", "Traceback")
 GPU_POLL_INTERVAL_S = 2.0
@@ -28,13 +32,20 @@ def complete_lines(stream):
         yield line
 
 
-def forward(events, log):
+def forward(events, log, capture=None):
     for line in complete_lines(events):
+        if capture is not None and line.startswith(PREFIX):
+            try:
+                capture(json.loads(line[len(PREFIX):]))
+            except json.JSONDecodeError:
+                print("Could not decode Web UI event.", file=sys.stderr, flush=True)
         print(line, end="", flush=True)
     if log is not None:
         for line in complete_lines(log):
             if line.startswith(ACTION_LOG_MARKERS):
                 event = {"type": "note", "model": "sim", "title": "TRON2", "text": line.rstrip()}
+                if capture is not None:
+                    capture(event)
                 print(PREFIX + json.dumps(event), flush=True)
 
 
@@ -72,12 +83,12 @@ def idle_gpu_indices(*options):
 
 
 @contextmanager
-def reserve_gpu(selection, runtime, *, wait_for_gpu=False):
+def reserve_gpu(selection, runtime, *, wait_for_gpu=False, check_client=check_connection):
     announced = False
     requested = None if selection == "auto" else int(selection)
     while True:
         if wait_for_gpu:
-            check_connection(0)
+            check_client(0)
         for gpu in idle_gpu_indices():
             if requested is not None and gpu != requested:
                 continue
@@ -92,7 +103,7 @@ def reserve_gpu(selection, runtime, *, wait_for_gpu=False):
                     # An inactive compute process can report zero GPU utilization.
                     if not idle_gpu_indices(*options) or nvidia_smi(*options, "--query-compute-apps=pid"):
                         continue
-                    check_connection(0)
+                    check_client(0)
                 yield str(gpu)
                 return
         if not wait_for_gpu:
@@ -100,7 +111,7 @@ def reserve_gpu(selection, runtime, *, wait_for_gpu=False):
         if not announced:
             print("Waiting for an idle simulation GPU.", flush=True)
             announced = True
-        check_connection(GPU_POLL_INTERVAL_S)
+        check_client(GPU_POLL_INTERVAL_S)
 
 
 def read_vdm_token():
@@ -121,18 +132,80 @@ def terminate(process):
         process.wait()
 
 
+def standalone_preview(args):
+    # This module also runs by file path over SSH, without an installed package.
+    if not __package__:
+        sys.path.insert(0, str(args.repo))
+    from capx.cli.tron2 import completed, record_event
+    from capx.cli.tron2_lifecycle import PreviewAttempt
+
+    attempt = args.attempt
+    episode = attempt.parent
+    try:
+        (attempt / "events").mkdir()
+    except OSError:
+        print("Could not create Web UI events directory.", file=sys.stderr, flush=True)
+        return None, None, None
+    preview = PreviewAttempt.open(attempt, episode.parent.parent.name, episode.name, seed=args.seed,
+                                  task=args.task, profile=args.tier, model=args.model)
+    if preview is None:
+        return None, None, None
+
+    index = 0
+
+    def capture(event):
+        nonlocal index
+        try:
+            index = record_event(attempt, index, event, recorder=preview.recorder)
+        except (OSError, KeyError, ValueError, TypeError):
+            print("Could not capture Web UI event.", file=sys.stderr, flush=True)
+
+    def finish(status):
+        if (attempt / "data" / "evaluation").is_dir():
+            (attempt / "evaluation").symlink_to("data/evaluation", target_is_directory=True)
+        result = completed(attempt)
+        if result is not None:
+            preview.finish("complete", result)
+        elif status["interrupted"]:
+            preview.finish("interrupted", reason=status["reason"])
+        else:
+            preview.finish("error", reason=status.get("reason", "invalid_result"))
+
+    return preview, capture, finish
+
+
 def run(args):
     attempt = args.attempt
     attempt.mkdir(parents=True)
     status = {"exit_code": 1, "interrupted": False}
     process = None
     log = None
+    capture = None
+    preview = None
+    finish_preview = None
+    failure_stage = "launch_failed"
+    forward_only = getattr(args, "web_ui_forward_only", False)
+    preview_enabled = args.web_ui_preview or forward_only
+    check_client = time.sleep if args.web_ui_preview else check_connection
+
+    def phase(state):
+        if preview is not None:
+            preview.transition(state)
+        if forward_only:
+            print(STATE_PREFIX + state, flush=True)
+
     leases = ExitStack()
     try:
+        if args.web_ui_preview:
+            preview, capture, finish_preview = standalone_preview(args)
         needs_vdm_token = args.tier == "M3" and args.vdm_model == CODEX_VDM_MODEL
         vdm_token = read_vdm_token() if needs_vdm_token else None
-        gpu = leases.enter_context(reserve_gpu(args.gpu, args.runtime, wait_for_gpu=args.wait_for_gpu))
+        failure_stage = "gpu_unavailable"
+        gpu = leases.enter_context(reserve_gpu(
+            args.gpu, args.runtime, wait_for_gpu=args.wait_for_gpu, check_client=check_client,
+        ))
         status["gpu"] = gpu
+        failure_stage = "launch_failed"
         event_path = attempt / "dashboard-events.log"
         event_path.touch()
         output = attempt / "data"
@@ -150,7 +223,7 @@ def run(args):
             OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2", MKL_NUM_THREADS="2",
             NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost",
         )
-        if args.web_ui_preview:
+        if preview_enabled:
             env["CAPX_WEB_V1"] = "1"
         url = "http://127.0.0.1:{}/v1/chat/completions"
         command = [
@@ -176,30 +249,48 @@ def run(args):
                 command, cwd=args.repo, env=env, stdin=subprocess.DEVNULL,
                 stdout=launcher_log, stderr=subprocess.STDOUT, start_new_session=True,
             )
+            failure_stage = "evaluation_failed"
+            if preview_enabled:
+                status["started_at"] = datetime.now(timezone.utc).isoformat()
+            phase("running")
             while process.poll() is None:
                 if log is None and tabletop.is_file():
                     log = tabletop.open(encoding="utf-8", errors="replace")
-                forward(events, log)
-                check_connection(0.25)
-            forward(events, log)
+                forward(events, log, capture)
+                check_client(0.25)
+            forward(events, log, capture)
             status["exit_code"] = process.returncode
+            if process.returncode:
+                status["reason"] = failure_stage
     except KeyboardInterrupt:
-        status.update(exit_code=130, interrupted=True)
+        status.update(exit_code=130, interrupted=True, reason="cancelled")
     except BrokenPipeError:
-        status.update(exit_code=130, interrupted=True)
+        status.update(exit_code=130, interrupted=True, reason="connection_lost")
     except Exception as error:
-        status["error"] = str(error)
+        status.update(error=str(error), reason=failure_stage)
         print(str(error), file=sys.stderr, flush=True)
     finally:
         try:
+            try:
+                phase("finishing")
+            except BrokenPipeError:
+                pass
             if process is not None and process.poll() is None:
                 terminate(process)
             if log is not None:
                 log.close()
+            if preview_enabled:
+                status["ended_at"] = datetime.now(timezone.utc).isoformat()
+            else:
+                status.pop("reason", None)
             temporary = attempt / "launch_status.tmp"
             temporary.write_text(json.dumps(status) + "\n")
             temporary.replace(attempt / "launch_status.json")
+            if finish_preview is not None:
+                finish_preview(status)
         finally:
+            if preview is not None:
+                preview.finish("error", reason="finalization_failed")
             leases.close()
     return status["exit_code"]
 
@@ -215,12 +306,21 @@ def main():
     parser.add_argument("--jitter", type=float, required=True)
     parser.add_argument("--task", choices=("cube-lift", "cube-stack"), default="cube-lift")
     parser.add_argument("--vdm-model", default=CODEX_VDM_MODEL)
-    parser.add_argument("--web-ui-preview", action="store_true")
+    preview = parser.add_mutually_exclusive_group()
+    preview.add_argument("--web-ui-preview", action="store_true",
+                         help="Record this standalone attempt for the React UI preview.")
+    preview.add_argument("--web-ui-forward-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--reuse-verified-vision", action="store_true")
     parser.add_argument("--wait-for-gpu", action="store_true", help="Wait for an idle GPU with --gpu auto.")
     args = parser.parse_args()
     if args.wait_for_gpu and args.gpu != "auto":
         parser.error("--wait-for-gpu requires --gpu auto.")
+    if args.web_ui_preview:
+        args.attempt = args.attempt.resolve()
+        names = args.attempt.parts[-4:]
+        if (len(names) != 4 or names[1] != "episodes" or not names[3].startswith("attempt-")
+                or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name) for name in names)):
+            parser.error("--web-ui-preview requires a batch/episodes/trial/attempt-* output directory.")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     signal.signal(signal.SIGHUP, signal.default_int_handler)
     args.attempt.parent.mkdir(parents=True, exist_ok=True)

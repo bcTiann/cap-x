@@ -12,6 +12,7 @@ from typing import Any, Literal, TypedDict
 
 VERSION = 1
 DIRECTORY = "web-v1"
+TERMINAL_STATES = frozenset({"complete", "error", "interrupted", "not_started", "cancelled", "replaced"})
 logger = logging.getLogger(__name__)
 
 EventKind = Literal[
@@ -46,7 +47,7 @@ def write_record(path: Path, value: dict) -> None:
 
 
 class AttemptRecorder:
-    def __init__(self, attempt: Path, batch: str, trial: str, *, seed: int, task: str, profile: str, model: str):
+    def __init__(self, attempt: Path, batch: str, trial: str, *, seed: int, task: str, profile: str, model: str, state: str = "running"):
         self.root = attempt / DIRECTORY
         self.root.mkdir()
         self.attempt = attempt
@@ -54,14 +55,18 @@ class AttemptRecorder:
         self.started = time.monotonic()
         self.seq = 0
         self.last_frame = float("-inf")
-        self.started_at = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(timezone.utc).isoformat()
+        self.started_at = now if state == "running" else None
+        self.running_since = self.started if self.started_at else None
         self.meta = {
             **self.ids, "version": VERSION, "seed": seed, "task": task, "profile": profile,
             "robot": "TRON2", "model": model, "mode": "evaluation", "startedAt": self.started_at,
-            "state": "running", "cameraSources": [{"id": "simulation", "label": "Simulation camera"}],
+            "state": state, "cameraSources": [{"id": "simulation", "label": "Simulation camera"}],
         }
+        if state == "queued":
+            self.meta["queuedAt"] = now
+        self.emit("attempt.state", state=state)
         write_record(self.root / "attempt.json", self.meta)
-        self.emit("attempt.state", state="running")
 
     def emit(self, kind: EventKind, **data: Any) -> None:
         event: Event = {
@@ -95,8 +100,37 @@ class AttemptRecorder:
         except (OSError, ValueError, TypeError):
             logger.warning("Could not capture Web UI event", exc_info=True)
 
-    def finish(self, state: str, result: dict | None) -> None:
-        elapsed = max(0, round((time.monotonic() - self.started) * 1000))
+    def _running_elapsed(self):
+        if self.running_since is None:
+            return None
+        return max(0, round((time.monotonic() - self.running_since) * 1000))
+
+    def transition(self, state: str, reason: str | None = None) -> None:
+        if self.meta["state"] == state or self.meta["state"] in TERMINAL_STATES:
+            return
+        if state == "running" and self.started_at is None:
+            self.started_at = datetime.now(timezone.utc).isoformat()
+            self.running_since = time.monotonic()
+            self.meta["startedAt"] = self.started_at
+        if state == "finishing":
+            self.meta["executionEndedAt"] = datetime.now(timezone.utc).isoformat()
+            self.meta["elapsedMs"] = self._running_elapsed()
+        self._state_event(state, reason)
+        write_record(self.root / "attempt.json", self.meta)
+
+    def _state_event(self, state, reason):
+        self.meta["state"] = state
+        if reason:
+            self.meta["reason"] = reason
+            self.emit("attempt.state", state=state, reason=reason)
+        else:
+            self.meta.pop("reason", None)
+            self.emit("attempt.state", state=state)
+
+    def finish(self, state: str, result: dict | None, reason: str | None = None) -> None:
+        if self.meta["state"] in TERMINAL_STATES:
+            return
+        elapsed = self.meta.get("elapsedMs", self._running_elapsed())
         if result:
             if isinstance(video := result.get("video"), str):
                 self.emit("media.ready", sourceId="simulation", asset=f"evaluation/{video}", mediaType="video")
@@ -108,6 +142,8 @@ class AttemptRecorder:
                 metrics = [{"key": k, "value": v} for k, v in result.items()
                            if k not in metadata and type(v) in (str, int, float, bool)]
             self.emit("metrics.recorded", metrics=metrics)
-        self.emit("attempt.state", state=state)
-        self.meta.update(state=state, endedAt=datetime.now(timezone.utc).isoformat(), elapsedMs=elapsed)
+        self._state_event(state, reason)
+        self.meta["elapsedMs"] = elapsed
+        if state in TERMINAL_STATES:
+            self.meta["endedAt"] = datetime.now(timezone.utc).isoformat()
         write_record(self.root / "attempt.json", self.meta)
